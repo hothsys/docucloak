@@ -8,7 +8,7 @@ import pymupdf as fitz
 import pytest
 from conftest import SAMPLE_LINES, make_pdf, pdf_text
 
-from lib import redaction
+from lib import pii, redaction
 from lib.redaction import _redact_pdf
 
 
@@ -431,3 +431,147 @@ def test_real_ocr_finds_pii_in_text_with_no_character_map(tmp_path):
     assert err is None and result["ocr_pages"] == 1 and result["matches"] >= 1
     text = ocr_pdf(out)
     assert "6789" not in text and "Balance due" in text
+
+
+# ─── Tightly leaded lines (issue #24) ───
+# search_for returns the needle's full line box. When lines are leaded tighter
+# than that box, the neighboring line's character boxes overlap it, and
+# apply_redactions deletes those characters too. The xfail tests pin the
+# expected behavior until the redaction rect is fitted to the needle's ink;
+# the passing removal test guards the fix against shrinking boxes too far.
+
+XFAIL_24 = pytest.mark.xfail(
+    reason="issue #24: redaction rect overlaps neighboring tightly leaded lines",
+    strict=True,
+)
+
+
+def make_tight_pdf(path, lines, fontsize=14, pitch=16.6, x=36, y0=50):
+    """Create a one-page PDF whose lines are leaded tighter than the line box."""
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    y = y0
+    for line in lines:
+        page.insert_text((x, y), line, fontsize=fontsize)
+        y += pitch
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def line_rect(path, needle):
+    """Line box of the line containing needle in the given document."""
+    doc = fitz.open(str(path))
+    try:
+        return fitz.Rect(doc[0].search_for(needle)[0])
+    finally:
+        doc.close()
+
+
+def black_fill_rects(page):
+    rects = []
+    for drawing in page.get_drawings():
+        fill = drawing.get("fill")
+        if fill and max(fill) < 0.1 and drawing["rect"].width > 3:
+            rects.append(drawing["rect"])
+    return rects
+
+
+def assert_pixels_dark(path, clip):
+    # Sample the interior: the drawn box's outer pixel rows anti-alias at 72dpi.
+    # Rect + tuple adds coordinates, so build the inset rect explicitly
+    # (RUF005's suggested unpacking would produce a plain tuple instead).
+    interior = fitz.Rect(clip.x0 + 1.5, clip.y0 + 1.5, clip.x1 - 1.5, clip.y1 - 1.5)
+    doc = fitz.open(str(path))
+    try:
+        pix = doc[0].get_pixmap(clip=interior)
+    finally:
+        doc.close()
+    samples = pix.samples
+    dark = sum(1 for i in range(0, len(samples), pix.n) if samples[i] < 40)
+    assert dark / (pix.width * pix.height) > 0.9
+
+
+@XFAIL_24
+def test_tight_leading_keeps_heading_below(tmp_path):
+    src = make_tight_pdf(tmp_path / "in.pdf", ["Policy Number: 0000-00-0000", "Coverage Period:"])
+    heading = line_rect(src, "Coverage Period:")
+    out = tmp_path / "out.pdf"
+    run(src, ["0000-00-0000"], out)
+    text = pdf_text(out)
+    assert "0000-00-0000" not in text
+    assert "Coverage Period:" in text
+    doc = fitz.open(str(out))
+    try:
+        boxes = black_fill_rects(doc[0])
+    finally:
+        doc.close()
+    assert not any(fitz.Rect(b) & heading for b in boxes), "fill must not overlap the heading"
+
+
+@XFAIL_24
+def test_tight_leading_keeps_line_above_phone_pii(tmp_path):
+    line_above = "Your rate depends on driving history and vehicle usage."
+    src = make_tight_pdf(
+        tmp_path / "in.pdf",
+        [line_above, "Questions? Call 555-123-4567 for a review."],
+    )
+    above = line_rect(src, "driving history")
+    out = tmp_path / "out.pdf"
+    result, err = _redact_pdf(src, [], out, threading.Event(), (pii.PHONE,))
+    assert err is None
+    assert result["matches"] == 1
+    text = pdf_text(out)
+    assert "555-123-4567" not in text
+    assert line_above in text
+    doc = fitz.open(str(out))
+    try:
+        boxes = black_fill_rects(doc[0])
+    finally:
+        doc.close()
+    assert not any(fitz.Rect(b) & above for b in boxes), "fill must not overlap the line above"
+
+
+@XFAIL_24
+def test_tight_leading_descender_needle_keeps_line_below(tmp_path):
+    src = make_tight_pdf(tmp_path / "in.pdf", ["gypsy-5500", "Coverage Period:"])
+    needle = line_rect(src, "gypsy-5500")
+    out = tmp_path / "out.pdf"
+    run(src, ["gypsy-5500"], out)
+    text = pdf_text(out)
+    assert "gypsy-5500" not in text
+    assert "Coverage Period:" in text
+    assert_pixels_dark(out, needle)  # descender ink must stay fully covered
+
+
+def test_tight_leading_still_removes_selected_text(tmp_path):
+    """The #24 fix must not shrink boxes so far that selected ink survives.
+
+    Removal proof, not just cover proof: dark pixels only show the box hides
+    the spot; the needle must also be gone from the text layer, the decoded
+    content streams, annotations and metadata, so no source content survives
+    underneath. The fixture uses WinAnsi-encoded ASCII, so the needle appears
+    as plain bytes in a decoded stream if any text operator kept it.
+    """
+    src = make_tight_pdf(tmp_path / "in.pdf", ["Policy Number: 0000-00-0000", "Coverage Period:"])
+    needle = line_rect(src, "0000-00-0000")
+    out = tmp_path / "out.pdf"
+    run(src, ["0000-00-0000"], out)
+    assert "0000-00-0000" not in pdf_text(out)
+    doc = fitz.open(str(out))
+    try:
+        words = [w[4] for w in doc[0].get_text("words")]
+        for page in doc:
+            for xref in page.get_contents():
+                assert b"0000-00-0000" not in doc.xref_stream(xref), (
+                    "needle survives in a decoded content stream"
+                )
+            assert page.first_annot is None, "redaction annotations must be consumed"
+            assert page.first_widget is None
+        assert doc.xref_xml_metadata() == 0, "XMP metadata must be dropped"
+        info_fields = {k: v for k, v in doc.metadata.items() if k != "format"}
+        assert not any(info_fields.values()), "document info metadata must be cleared"
+    finally:
+        doc.close()
+    assert "0000-00-0000" not in words
+    assert_pixels_dark(out, needle)  # covers the spot; the checks above prove removal
