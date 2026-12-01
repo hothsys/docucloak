@@ -555,15 +555,42 @@ def test_tight_leading_keeps_line_above_phone_pii(tmp_path):
     )
 
 
-def test_tight_leading_descender_needle_fails_closed(tmp_path):
-    """Descenders reach below the next line's character boxes, so covering them
-    would delete that line's characters. Neither half may give: fail closed."""
+def test_tight_leading_descender_needle_keeps_neighbor_line(tmp_path):
+    """Descenders reach below the next line's character boxes. Only a thin strip of
+    the needle's own boxes is cut, so the next line's characters survive."""
     src = make_tight_pdf(tmp_path / "in.pdf", ["gypsy-5500", "Coverage Period:"])
     out = tmp_path / "out.pdf"
     result, err = run(src, ["gypsy-5500"], out)
-    assert result is None
-    assert err is not None and "Page 1" in err
-    assert not out.exists()
+    assert err is None
+    assert result["matches"] == 1
+    text = pdf_text(out)
+    assert "gypsy-5500" not in text
+    assert "Coverage Period:" in text
+
+
+def test_tight_body_text_keeps_every_neighbor_character(tmp_path):
+    """Normal small body text leaded just above the font size (issue #29): the
+    neighboring lines' character boxes reach into the needle's line, but removing
+    the needle must neither fail nor delete a character that was not selected."""
+    lines = [
+        "Policy Number: 0000-00-0000",
+        "Coverage Period: 01/01/2027 to 07/01/2027",
+        "Insured vehicle and the listed drivers",
+    ]
+    src = make_tight_pdf(tmp_path / "in.pdf", lines, fontsize=10, pitch=11.5)
+    before = pdf_text(src)
+    out = tmp_path / "out.pdf"
+    for needle in ("0000-00-0000", "Coverage", "the", "Insured"):
+        if out.exists():
+            out.unlink()
+        _, err = run(src, [needle], out)
+        assert err is None, needle
+        after = pdf_text(out)
+        assert needle not in after
+        kept = before.replace(needle, "")
+        assert sorted(after.replace("\n", "").replace(" ", "")) == sorted(
+            kept.replace("\n", "").replace(" ", "")
+        ), needle
 
 
 def test_tight_leading_still_removes_selected_text(tmp_path):

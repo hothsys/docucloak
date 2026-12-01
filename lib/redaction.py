@@ -286,12 +286,40 @@ def _fit_rect_vertically(page, rect, chars):
     return fitz.Rect(rect.x0, top, rect.x1, bottom)
 
 
-def _check_no_collateral(chars, matched, fitted, pno):
-    """Fail closed if removing the fitted boxes would also delete unselected text.
+def _removal_strip(chars, rect):
+    """The part of a redaction box that is sent to apply_redactions to delete text.
 
-    apply_redactions deletes every character whose box touches a redaction
-    rect. The characters of each matched line are the selection; any other
-    character touching a fitted box is collateral.
+    apply_redactions deletes every character whose full line box (ascent to
+    descent, taller than the ink) touches the rect, by any amount. On tightly
+    set text the neighboring line's boxes reach a point or two into this line,
+    so even an ink-fitted box deletes them. A thin strip through the middle of
+    the needle's own line boxes still touches every needle character but stays
+    clear of those edges. The visible black box is drawn separately at full size.
+    Returns None when there is no text to cut (OCR text), so the full rect is used.
+    """
+    needle, baseline = _needle_chars(chars, rect)
+    if not needle:
+        return None
+    top = min(b.y0 for b in needle)
+    bottom = max(b.y1 for b in needle)
+    height = bottom - top
+    middle = baseline - 0.28 * height
+    half = max(0.08 * height, 0.25)
+    strip = fitz.Rect(rect.x0, middle - half, rect.x1, middle + half)
+    # Every needle character must still be touched, or its text would survive
+    for box in needle:
+        hit = box & strip
+        if hit.is_empty or hit.width <= 0 or hit.height <= 0:
+            return None
+    return strip
+
+
+def _check_no_collateral(chars, matched, cuts, pno):
+    """Fail closed if removing the cut strips would also delete unselected text.
+
+    apply_redactions deletes every character whose box touches a cut rect.
+    The characters of each matched line are the selection; any other
+    character touching a cut is collateral.
     """
     selected = set()
     for rect in matched:
@@ -299,8 +327,8 @@ def _check_no_collateral(chars, matched, fitted, pno):
     for box, _ in chars:
         if tuple(box) in selected:
             continue
-        for fit in fitted:
-            hit = box & fit
+        for cut in cuts:
+            hit = box & cut
             if hit.width > 0.01 and hit.height > 0.01:
                 logger.warning("Page %d: selected text overlaps neighboring text", pno + 1)
                 raise RedactionError(MSG_OVERLAP.format(page=pno + 1))
@@ -419,7 +447,8 @@ def _analyze_pages(doc, page_numbers, terms: list[str], cancel_event, label: str
         if digital:
             chars = _page_chars(page)
             fitted = [_fit_rect_vertically(page, r, chars) for r in digital]
-            _check_no_collateral(chars, digital, fitted, pno)
+            cuts = [_removal_strip(chars, f) or f for f in fitted]
+            _check_no_collateral(chars, digital, cuts, pno)
             rects.extend(tuple(r) for r in fitted)
         if _page_needs_ocr(page, page_text):
             try:
@@ -490,10 +519,17 @@ def _write_redacted_pdf(
     """Apply the redactions and save. If nothing matched anywhere, write nothing."""
     for pno, rects in rects_by_page.items():
         page = doc[pno]
-        for r in rects:
-            page.add_redact_annot(fitz.Rect(r), fill=(0, 0, 0))
-        # Remove the text and blank the image pixels under each box, not just cover them
+        full = [fitz.Rect(r) for r in rects]
+        chars = [] if _page_needs_ocr(page) else _page_chars(page)
+        cuts = [_removal_strip(chars, r) or r for r in full] if chars else full
+        for cut in cuts:
+            page.add_redact_annot(cut, fill=False)
+        # Remove the text and blank the image pixels under each cut, not just cover them
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
+        # Then draw the full black boxes without deleting any more text
+        for r in full:
+            page.add_redact_annot(r, fill=(0, 0, 0))
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS, text=fitz.PDF_REDACT_TEXT_NONE)
     metadata_matches, metadata_pii = _hidden_matches(doc, terms, pii_kinds)
     counts = dict(pii_counts or {})
     for kind, count in metadata_pii.items():
