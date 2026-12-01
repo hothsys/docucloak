@@ -186,7 +186,6 @@ def _task_finalize(
     input_path, output_path = Path(input_path), Path(output_path)
     if jobs._JobCancel(job_id).is_set():
         return None
-    had_previous_output = redaction._remove_previous_output(output_path)
     doc = redaction._open_pdf(input_path)
     try:
         result = redaction._write_redacted_pdf(
@@ -203,6 +202,7 @@ def _task_finalize(
     finally:
         doc.close()
         _release_memory()
+    had_previous_output = redaction._drop_stale_output(output_path, result, None)
     return redaction._file_info(input_path, output_path, result, None, had_previous_output)
 
 

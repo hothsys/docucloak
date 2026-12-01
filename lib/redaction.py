@@ -1,5 +1,6 @@
 """Search and redact PDFs and images, including scanned pages handled by OCR."""
 
+import os
 import unicodedata
 from pathlib import Path
 
@@ -27,6 +28,10 @@ MSG_UNREADABLE_IMAGE = "This image couldn't be opened. It may be damaged."
 MSG_NEEDS_TESSERACT = "Reading text in scanned pages and images needs Tesseract. Install it with: brew install tesseract"
 MSG_OCR_TIMEOUT = "Reading the text in this file took too long, so it was stopped."
 MSG_CRASHED = "This file couldn't be processed. It may be damaged."
+MSG_OVERLAP = (
+    "Page {page}: a selected term sits too close to neighboring text to remove without "
+    "damaging it, so nothing was saved for this file. Any earlier output was left as it was."
+)
 MSG_UNEXPECTED = "Something went wrong with this file. Details are in the server log."
 
 
@@ -193,6 +198,114 @@ def _ocr_matches(img, terms: list[str], cancel_event, pii_kinds=()):
     return found, pii_counts
 
 
+FIT_SCALE = 4  # render scale for measuring a match's ink rows
+FIT_MARGIN = 0.5  # points of cover kept above and below the ink rows
+
+
+def _page_chars(page, clip=None):
+    """(bbox, baseline y) of every non-space character on the page or in clip."""
+    return [
+        (fitz.Rect(c["bbox"]), c["origin"][1])
+        for block in page.get_text("rawdict", clip=clip)["blocks"]
+        for line in block.get("lines", ())
+        for span in line["spans"]
+        for c in span["chars"]
+        if c["c"].strip()
+    ]
+
+
+def _needle_chars(chars, rect):
+    """The characters of the matched line inside rect, and their baseline.
+
+    search_for's rect holds one line's characters. A neighbor's characters can
+    also have their centers inside it when lines are leaded tightly, so group
+    the candidates by baseline and take the largest group, preferring the
+    baseline where a line box puts it.
+    """
+    inside = [
+        (b, y)
+        for b, y in chars
+        if rect.x0 <= (b.x0 + b.x1) / 2 <= rect.x1 and rect.y0 <= (b.y0 + b.y1) / 2 <= rect.y1
+    ]
+    if not inside:
+        return [], None
+    groups = {}
+    for b, y in inside:
+        groups.setdefault(round(y * 2) / 2, []).append(b)
+    expected = rect.y0 + 0.78 * rect.height
+    baseline = max(groups, key=lambda y: (len(groups[y]), -abs(y - expected)))
+    return groups[baseline], baseline
+
+
+def _fit_rect_vertically(page, rect, chars):
+    """Shrink a search_for line box to the ink rows of the text inside it.
+
+    search_for returns the whole line box (ascent to descent). When lines are
+    leaded tighter than that box, the neighboring line's character boxes overlap
+    it and apply_redactions would delete those characters too. Only the top and
+    bottom move, never the x-range (already the needle's exact extent), and the
+    box never grows. The ink band is the run of ink rows around the needle's
+    baseline (small gaps such as the dot of an "i" are bridged), so a neighbor's
+    descenders inside the line box are left out; neighbor ink that touches the
+    band is covered by it and caught by _check_no_collateral. If no ink is
+    found the rect is returned unchanged.
+    """
+    rect = fitz.Rect(rect)
+    _, baseline = _needle_chars(chars, rect)
+    pix = page.get_pixmap(
+        matrix=fitz.Matrix(FIT_SCALE, FIT_SCALE), clip=rect, colorspace=fitz.csGRAY, alpha=False
+    )
+    if baseline is None or pix.width == 0 or pix.height == 0:
+        return rect
+    samples = pix.samples
+    background = sorted(samples)[len(samples) // 2]
+    limit = min(160, background - 60)
+    ink = [
+        r for r in range(pix.height) if min(samples[r * pix.width : (r + 1) * pix.width]) < limit
+    ]
+    if not ink:
+        return rect
+    base_row = round((baseline - rect.y0) * FIT_SCALE)
+    gap = max(1, round(0.1 * rect.height * FIT_SCALE))
+    bands, start, last = [], ink[0], ink[0]
+    for r in ink[1:]:
+        if r - last > gap:
+            bands.append((start, last))
+            start = r
+        last = r
+    bands.append((start, last))
+
+    def distance(band):
+        if band[0] <= base_row <= band[1]:
+            return 0
+        return min(abs(band[0] - base_row), abs(band[1] - base_row))
+
+    first, final = min(bands, key=distance)
+    top = max(rect.y0, rect.y0 + first / FIT_SCALE - FIT_MARGIN)
+    bottom = min(rect.y1, rect.y0 + (final + 1) / FIT_SCALE + FIT_MARGIN)
+    return fitz.Rect(rect.x0, top, rect.x1, bottom)
+
+
+def _check_no_collateral(chars, matched, fitted, pno):
+    """Fail closed if removing the fitted boxes would also delete unselected text.
+
+    apply_redactions deletes every character whose box touches a redaction
+    rect. The characters of each matched line are the selection; any other
+    character touching a fitted box is collateral.
+    """
+    selected = set()
+    for rect in matched:
+        selected.update(tuple(b) for b in _needle_chars(chars, rect)[0])
+    for box, _ in chars:
+        if tuple(box) in selected:
+            continue
+        for fit in fitted:
+            hit = box & fit
+            if hit.width > 0.01 and hit.height > 0.01:
+                logger.warning("Page %d: selected text overlaps neighboring text", pno + 1)
+                raise RedactionError(MSG_OVERLAP.format(page=pno + 1))
+
+
 def _hidden_matches(doc, terms: list[str], pii_kinds=()):
     """Count terms and PII found in properties, XMP metadata and bookmarks.
 
@@ -268,6 +381,7 @@ def _analyze_pages(doc, page_numbers, terms: list[str], cancel_event, label: str
             return None
         page = doc[pno]
         rects = []
+        digital = []
         textpage = page.get_textpage()  # extract the text once, search it for every term
         page_text = textpage.extractText()
         # Detected values join the term list as literal needles, so the existing
@@ -300,8 +414,13 @@ def _analyze_pages(doc, page_numbers, terms: list[str], cancel_event, label: str
                     len(found),
                 )
                 pii_counts[kind] = pii_counts.get(kind, 0) + len(found)
-            rects.extend(tuple(r) for r in found)
+            digital.extend(fitz.Rect(r) for r in found)
             matches += len(found)
+        if digital:
+            chars = _page_chars(page)
+            fitted = [_fit_rect_vertically(page, r, chars) for r in digital]
+            _check_no_collateral(chars, digital, fitted, pno)
+            rects.extend(tuple(r) for r in fitted)
         if _page_needs_ocr(page, page_text):
             try:
                 import pytesseract  # noqa: F401
@@ -397,7 +516,12 @@ def _write_redacted_pdf(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # garbage=3 drops objects no longer referenced (old images, metadata) so
     # redacted content cannot be recovered from the file
-    doc.save(str(output_path), garbage=3, deflate=True)
+    tmp = _temp_output_path(output_path)
+    try:
+        doc.save(str(tmp), garbage=3, deflate=True)
+        os.replace(tmp, output_path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return result
 
 
@@ -491,13 +615,24 @@ def _redact_image(
     if pii_counts:
         result["pii"] = pii_counts
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(str(output_path))
+    tmp = _temp_output_path(output_path)
+    try:
+        img.save(str(tmp), format=Image.registered_extensions()[output_path.suffix.lower()])
+        os.replace(tmp, output_path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return result, None
 
 
+def _temp_output_path(output_path: Path) -> Path:
+    """Where output is written first: a failed run never touches a usable result."""
+    return output_path.with_name(f".{output_path.name}.tmp")
+
+
 def _remove_previous_output(output_path: Path) -> bool:
-    """Drop output from a previous run so the output dir always reflects the
-    current terms (do not invent a new name)."""
+    """Drop output from a previous run when nothing matched this time, so the
+    output dir reflects the current terms. Errors never come here: a failed or
+    aborted run keeps the previous output."""
     if output_path.exists():
         output_path.unlink()
         return True
@@ -507,6 +642,13 @@ def _remove_previous_output(output_path: Path) -> bool:
 def _describe_pii_counts(counts):
     """Counts and type names only: detected values never reach the log."""
     return ", ".join(f"{n} {pii.LABELS[kind]}{'' if n == 1 else 's'}" for kind, n in counts.items())
+
+
+def _drop_stale_output(output_path: Path, result, err) -> bool:
+    """Remove the previous output only when this run matched nothing."""
+    if not err and result and result.get("skipped"):
+        return _remove_previous_output(output_path)
+    return False
 
 
 def _file_info(input_path, output_path, result, err, had_previous_output):
@@ -544,7 +686,6 @@ def _file_info(input_path, output_path, result, err, had_previous_output):
 
 def _redact_file(input_path: Path, output_path: Path, terms: list[str], cancel_event, pii_kinds=()):
     logger.info("Redacting %s", input_path)
-    had_previous_output = _remove_previous_output(output_path)
     suffix = input_path.suffix.lower()
     if suffix == ".pdf":
         result, err = _redact_pdf(input_path, terms, output_path, cancel_event, pii_kinds)
@@ -552,4 +693,5 @@ def _redact_file(input_path: Path, output_path: Path, terms: list[str], cancel_e
         result, err = _redact_image(input_path, terms, output_path, cancel_event, pii_kinds)
     else:
         result, err = None, "This file type isn't supported."
+    had_previous_output = _drop_stale_output(output_path, result, err)
     return _file_info(input_path, output_path, result, err, had_previous_output)

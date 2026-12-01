@@ -43,11 +43,16 @@ def test_draws_black_box_over_match(sample_pdf, tmp_path):
     src.close()
     run(sample_pdf, ["John Doe"], out)
     doc = fitz.open(str(out))
-    pix = doc[0].get_pixmap(clip=rect)
-    doc.close()
-    samples = pix.samples
-    dark = sum(1 for i in range(0, len(samples), pix.n) if samples[i] < 40)
-    assert dark / (pix.width * pix.height) > 0.9
+    try:
+        boxes = black_fill_rects(doc[0])
+    finally:
+        doc.close()
+    # The box is fitted vertically to the ink, so it sits inside the line box but
+    # covers the match's full width and its vertical center
+    center = fitz.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
+    box = next(b for b in boxes if center in fitz.Rect(b))
+    assert box.x0 <= rect.x0 + 0.5 and box.x1 >= rect.x1 - 0.5
+    assert_pixels_dark(out, box)
 
 
 def test_search_is_case_insensitive(sample_pdf, tmp_path):
@@ -436,14 +441,9 @@ def test_real_ocr_finds_pii_in_text_with_no_character_map(tmp_path):
 # ─── Tightly leaded lines (issue #24) ───
 # search_for returns the needle's full line box. When lines are leaded tighter
 # than that box, the neighboring line's character boxes overlap it, and
-# apply_redactions deletes those characters too. The xfail tests pin the
-# expected behavior until the redaction rect is fitted to the needle's ink;
-# the passing removal test guards the fix against shrinking boxes too far.
-
-XFAIL_24 = pytest.mark.xfail(
-    reason="issue #24: redaction rect overlaps neighboring tightly leaded lines",
-    strict=True,
-)
+# apply_redactions deletes those characters too. The redaction rect is fitted
+# vertically to the needle's ink; the removal test guards against shrinking
+# boxes too far, and genuine ink overlap fails closed.
 
 
 def make_tight_pdf(path, lines, fontsize=14, pitch=16.6, x=36, y0=50):
@@ -457,6 +457,16 @@ def make_tight_pdf(path, lines, fontsize=14, pitch=16.6, x=36, y0=50):
     doc.save(str(path))
     doc.close()
     return path
+
+
+def word_rects(path, text):
+    """Boxes of the words of text (their characters' own boxes, not the line box)."""
+    doc = fitz.open(str(path))
+    try:
+        wanted = set(text.split())
+        return [fitz.Rect(w[:4]) for w in doc[0].get_text("words") if w[4] in wanted]
+    finally:
+        doc.close()
 
 
 def line_rect(path, needle):
@@ -477,6 +487,17 @@ def black_fill_rects(page):
     return rects
 
 
+def fill_over(path, rect):
+    """The black fill that sits over the middle of rect (a match's line box)."""
+    doc = fitz.open(str(path))
+    try:
+        boxes = black_fill_rects(doc[0])
+    finally:
+        doc.close()
+    center = fitz.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
+    return next(fitz.Rect(b) for b in boxes if center in fitz.Rect(b))
+
+
 def assert_pixels_dark(path, clip):
     # Sample the interior: the drawn box's outer pixel rows anti-alias at 72dpi.
     # Rect + tuple adds coordinates, so build the inset rect explicitly
@@ -492,10 +513,9 @@ def assert_pixels_dark(path, clip):
     assert dark / (pix.width * pix.height) > 0.9
 
 
-@XFAIL_24
 def test_tight_leading_keeps_heading_below(tmp_path):
     src = make_tight_pdf(tmp_path / "in.pdf", ["Policy Number: 0000-00-0000", "Coverage Period:"])
-    heading = line_rect(src, "Coverage Period:")
+    heading = word_rects(src, "Coverage Period:")
     out = tmp_path / "out.pdf"
     run(src, ["0000-00-0000"], out)
     text = pdf_text(out)
@@ -506,17 +526,18 @@ def test_tight_leading_keeps_heading_below(tmp_path):
         boxes = black_fill_rects(doc[0])
     finally:
         doc.close()
-    assert not any(fitz.Rect(b) & heading for b in boxes), "fill must not overlap the heading"
+    assert not any(fitz.Rect(b).intersects(h) for b in boxes for h in heading), (
+        "fill must not overlap the heading"
+    )
 
 
-@XFAIL_24
 def test_tight_leading_keeps_line_above_phone_pii(tmp_path):
     line_above = "Your rate depends on driving history and vehicle usage."
     src = make_tight_pdf(
         tmp_path / "in.pdf",
         [line_above, "Questions? Call 555-123-4567 for a review."],
     )
-    above = line_rect(src, "driving history")
+    above = word_rects(src, "driving history")
     out = tmp_path / "out.pdf"
     result, err = _redact_pdf(src, [], out, threading.Event(), (pii.PHONE,))
     assert err is None
@@ -529,19 +550,20 @@ def test_tight_leading_keeps_line_above_phone_pii(tmp_path):
         boxes = black_fill_rects(doc[0])
     finally:
         doc.close()
-    assert not any(fitz.Rect(b) & above for b in boxes), "fill must not overlap the line above"
+    assert not any(fitz.Rect(b).intersects(a) for b in boxes for a in above), (
+        "fill must not overlap the line above"
+    )
 
 
-@XFAIL_24
-def test_tight_leading_descender_needle_keeps_line_below(tmp_path):
+def test_tight_leading_descender_needle_fails_closed(tmp_path):
+    """Descenders reach below the next line's character boxes, so covering them
+    would delete that line's characters. Neither half may give: fail closed."""
     src = make_tight_pdf(tmp_path / "in.pdf", ["gypsy-5500", "Coverage Period:"])
-    needle = line_rect(src, "gypsy-5500")
     out = tmp_path / "out.pdf"
-    run(src, ["gypsy-5500"], out)
-    text = pdf_text(out)
-    assert "gypsy-5500" not in text
-    assert "Coverage Period:" in text
-    assert_pixels_dark(out, needle)  # descender ink must stay fully covered
+    result, err = run(src, ["gypsy-5500"], out)
+    assert result is None
+    assert err is not None and "Page 1" in err
+    assert not out.exists()
 
 
 def test_tight_leading_still_removes_selected_text(tmp_path):
@@ -574,4 +596,39 @@ def test_tight_leading_still_removes_selected_text(tmp_path):
     finally:
         doc.close()
     assert "0000-00-0000" not in words
-    assert_pixels_dark(out, needle)  # covers the spot; the checks above prove removal
+    assert_pixels_dark(
+        out, fill_over(out, needle)
+    )  # covers the spot; the checks above prove removal
+
+
+def test_overlapping_ink_fails_closed_and_writes_nothing(tmp_path):
+    """Lines leaded so tight that neighbor ink sits in the needle's rows."""
+    src = make_tight_pdf(tmp_path / "in.pdf", ["Policy 0000-00-0000", "Coverage Period:"], pitch=9)
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["0000-00-0000"], out)
+    assert result is None
+    assert err is not None and "Page 1" in err and "0000" not in err
+    assert not out.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_failed_run_keeps_previous_output(tmp_path):
+    from lib.redaction import _redact_file
+
+    src = make_tight_pdf(tmp_path / "in.pdf", ["Policy 0000-00-0000", "Coverage Period:"], pitch=9)
+    out = tmp_path / "in_redacted.pdf"
+    out.write_bytes(b"previous good output")
+    info = _redact_file(src, out, ["0000-00-0000"], threading.Event())
+    assert info["error"] and info["path"] is None
+    assert out.read_bytes() == b"previous good output"
+
+
+def test_no_match_still_removes_previous_output(tmp_path):
+    from lib.redaction import _redact_file
+
+    src = make_tight_pdf(tmp_path / "in.pdf", ["Policy 0000-00-0000", "Coverage Period:"])
+    out = tmp_path / "in_redacted.pdf"
+    out.write_bytes(b"stale")
+    info = _redact_file(src, out, ["not in the file"], threading.Event())
+    assert info["result"]["skipped"] is True
+    assert not out.exists()
