@@ -2,6 +2,9 @@
 # Start, stop, check DocuCloak.
 set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Prefer the project venv (org convention, hothsys/.github#57); fall back to the system python.
+PYTHON="$APP_DIR/.venv/bin/python"
+[[ -x "$PYTHON" ]] || PYTHON="python3"
 source "$APP_DIR/app.conf"
 APP_TITLE="${APP_TITLE:-$APP_NAME}"
 PID_FILE="$APP_DIR/.server.pid"
@@ -54,7 +57,7 @@ start() {
     return 1
   fi
   code_checksum > "$CODE_FILE"
-  nohup python3 "$APP_DIR/app.py" >> "$LOG_FILE" 2>&1 &
+  nohup "$PYTHON" "$APP_DIR/app.py" >> "$LOG_FILE" 2>&1 &
   pid=$!
   echo "$pid" > "$PID_FILE"
   echo "$port" > "$PORT_FILE"

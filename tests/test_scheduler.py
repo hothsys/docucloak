@@ -176,6 +176,7 @@ def test_split_pdf_redacts_exactly_like_single_task(server, tmp_path, monkeypatc
     assert pdf_text(tmp_path / "out" / "long_redacted.pdf") == pdf_text(single_out)
 
 
+@needs_tesseract
 def test_progress_survey_and_page_counts(server, tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "TEXT_CHUNK_PAGES", 3)
     make_pdf(tmp_path / "in" / "a.pdf", [["Alice Smith"]] * 7)

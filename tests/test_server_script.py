@@ -30,8 +30,12 @@ def copy(tmp_path):
     (app_dir / "app.conf").write_text(conf)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "open").write_text("#!/bin/sh\n")
-    (bin_dir / "open").chmod(0o755)
+    for name in ("open", "xdg-open"):
+        (bin_dir / name).write_text("#!/bin/sh\n")
+        (bin_dir / name).chmod(0o755)
+    repo_python = REPO_DIR / ".venv" / "bin" / "python"
+    if repo_python.exists():
+        (app_dir / ".venv").symlink_to(REPO_DIR / ".venv")
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
 
     def sh(*args):
@@ -115,11 +119,12 @@ def configured_port(app_dir):
 def record_browser_opening(app_dir):
     """Replace the stubbed `open` with one that records whether the page answered at that moment."""
     log = app_dir.parent / "browser.log"
-    stub = app_dir.parent / "bin" / "open"
-    stub.write_text(
+    script = (
         f'#!/bin/sh\nif curl --noproxy "*" -s -o /dev/null -m 2 "$1"; then echo ready >> {log}; '
         f"else echo unreachable >> {log}; fi\n"
     )
+    for name in ("open", "xdg-open"):
+        (app_dir.parent / "bin" / name).write_text(script)
     return log
 
 
