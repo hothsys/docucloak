@@ -177,6 +177,131 @@ def test_skipped_file_keeps_its_metadata_untouched(tmp_path):
     assert result["skipped"] and src.read_bytes() == before
 
 
+# ─── Embedded file attachments ───────────────────────────────────────────────
+
+
+def pdf_with_attachment(path, page_lines, attachments):
+    """A PDF with embedded files: attachments maps name to bytes."""
+    make_pdf(path, [page_lines])
+    doc = fitz.open(str(path))
+    for name, data in attachments.items():
+        doc.embfile_add(name, data)
+    doc.saveIncr()
+    doc.close()
+    return path
+
+
+def test_term_only_in_attachment_is_removed_and_copy_produced(tmp_path):
+    src = pdf_with_attachment(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        {
+            "notes.txt": b"Meeting notes for Alice Smith",
+            "clean.txt": b"Nothing sensitive here",
+        },
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["alice smith"], out)
+    assert err is None
+    assert result == {
+        "matches": 0,
+        "pages": 1,
+        "attachment_matches": 1,
+        "removed_attachments": ["notes.txt"],
+    }
+    assert out.exists()
+    doc = fitz.open(str(out))
+    assert doc.embfile_names() == ["clean.txt"]
+    doc.close()
+    assert not raw_pdf_contains(out, "Alice")
+    doc = fitz.open(str(src))
+    assert doc.embfile_names() == ["notes.txt", "clean.txt"]
+    doc.close()
+
+
+def test_matching_attachment_removed_alongside_page_match(tmp_path):
+    src = pdf_with_attachment(
+        tmp_path / "a.pdf",
+        ["Statement for Alice Smith"],
+        {"notes.txt": b"Alice Smith again"},
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["Alice Smith"], out)
+    assert err is None
+    assert result == {
+        "matches": 1,
+        "pages": 1,
+        "attachment_matches": 1,
+        "removed_attachments": ["notes.txt"],
+    }
+    assert "Alice" not in pdf_text(out)
+    assert not raw_pdf_contains(out, "Alice")
+
+
+def test_attachment_with_no_match_is_kept(tmp_path):
+    src = pdf_with_attachment(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        {"notes.txt": b"Nothing sensitive here"},
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["not anywhere"], out)
+    assert (result, err) == ({"matches": 0, "pages": 1, "skipped": True}, None)
+    assert not out.exists()
+    doc = fitz.open(str(src))
+    assert doc.embfile_names() == ["notes.txt"]
+    doc.close()
+
+
+def test_binary_attachment_bytes_are_searched(tmp_path):
+    src = pdf_with_attachment(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        {"data.bin": b"\x00\x01\x02Alice Smith\xff\xfe"},
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["alice smith"], out)
+    assert err is None
+    assert result["removed_attachments"] == ["data.bin"]
+    assert not raw_pdf_contains(out, "Alice")
+
+
+def test_pii_only_in_attachment_triggers_cleaned_copy(tmp_path):
+    src = pdf_with_attachment(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        {"notes.txt": b"Call 555-123-4567 for details"},
+    )
+    out = tmp_path / "out.pdf"
+    result, err = _redact_pdf(src, [], out, threading.Event(), (pii.PHONE,))
+    assert err is None
+    assert result == {
+        "matches": 0,
+        "pages": 1,
+        "removed_attachments": ["notes.txt"],
+        "pii": {pii.PHONE: 1},
+    }
+    assert out.exists()
+    assert not raw_pdf_contains(out, "555-123-4567")
+
+
+def test_removed_attachment_is_named_in_result_summary(tmp_path, caplog):
+    import logging
+
+    from lib.redaction import _redact_file
+
+    src = pdf_with_attachment(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        {"notes.txt": b"Meeting notes for Alice Smith"},
+    )
+    out = tmp_path / "a_redacted.pdf"
+    with caplog.at_level(logging.INFO, logger="docucloak"):
+        info = _redact_file(src, out, ["Alice Smith"], threading.Event())
+    assert info["error"] is None and info["path"] == str(out)
+    assert "removed attachment(s): notes.txt" in caplog.text
+
+
 def test_redacted_text_cannot_be_recovered_from_file(sample_pdf, tmp_path):
     out = tmp_path / "out.pdf"
     run(sample_pdf, ["123-45-6789", "John Doe"], out)
