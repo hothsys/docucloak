@@ -410,6 +410,31 @@ def _clear_annot_widget_matches(doc, annots, widgets):
         doc.xref_set_key(widget.xref, "AP", "null")
 
 
+def _attachment_matches(doc, terms: list[str], pii_kinds=()):
+    """Count terms and PII found in embedded file attachments.
+
+    Returns (term_matches, pii_counts, matched_names): matched_names lists
+    every attachment holding at least one term or PII value. Attachment
+    bytes decode as UTF-8 with undecodable bytes replaced, so binary
+    attachments stay searchable as text.
+    """
+    matches = 0
+    pii_counts = {}
+    matched_names = []
+    for name in doc.embfile_names():
+        text = doc.embfile_get(name).decode("utf-8", errors="replace")
+        found = sum(text.lower().count(term.lower()) for term in terms)
+        pii_here = {}
+        for match in pii.find_pii(text, pii_kinds):
+            pii_here[match.kind] = pii_here.get(match.kind, 0) + 1
+        if found or pii_here:
+            matched_names.append(name)
+        matches += found
+        for kind, count in pii_here.items():
+            pii_counts[kind] = pii_counts.get(kind, 0) + count
+    return matches, pii_counts, matched_names
+
+
 UNREADABLE_TEXT_SHARE = (
     0.02  # above this share of unmapped characters, a page's text layer is gibberish
 )
@@ -593,6 +618,11 @@ def _write_redacted_pdf(
     counts = dict(pii_counts or {})
     for kind, count in metadata_pii.items():
         counts[kind] = counts.get(kind, 0) + count
+    attachment_matches, attachment_pii, removed_attachments = _attachment_matches(
+        doc, terms, pii_kinds
+    )
+    for kind, count in attachment_pii.items():
+        counts[kind] = counts.get(kind, 0) + count
     for kind, count in annot_pii.items():
         counts[kind] = counts.get(kind, 0) + count
     result = {"matches": matches, "pages": len(doc)}
@@ -602,9 +632,19 @@ def _write_redacted_pdf(
         result["metadata_matches"] = metadata_matches
     if annot_matches:
         result["annotation_matches"] = annot_matches
+    if attachment_matches:
+        result["attachment_matches"] = attachment_matches
+    if removed_attachments:
+        result["removed_attachments"] = removed_attachments
     if counts:
         result["pii"] = counts
-    if matches == 0 and metadata_matches == 0 and annot_matches == 0 and not counts:
+    if (
+        matches == 0
+        and metadata_matches == 0
+        and annot_matches == 0
+        and attachment_matches == 0
+        and not counts
+    ):
         return {**result, "skipped": True}
     # Properties, XMP metadata and bookmarks can repeat sensitive text: clear them
     bookmarks = len(doc.get_toc())
@@ -613,6 +653,10 @@ def _write_redacted_pdf(
     doc.set_toc([])
     logger.debug("%s: cleared document metadata and %d bookmark(s)", label, bookmarks)
     _clear_annot_widget_matches(doc, annots, widgets)
+    # A matching attachment is removed whole: redacting inside it is out of scope
+    for name in removed_attachments:
+        doc.embfile_del(name)
+        logger.debug("%s: removed matching attachment %s", label, name)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # garbage=3 drops objects no longer referenced (old images, metadata) so
     # redacted content cannot be recovered from the file
@@ -768,6 +812,8 @@ def _file_info(input_path, output_path, result, err, had_previous_output):
             extra += f", {result['metadata_matches']} in metadata/bookmarks"
         if result.get("annotation_matches"):
             extra += f", {result['annotation_matches']} in annotations/form fields"
+        if result.get("removed_attachments"):
+            extra += f", removed attachment(s): {', '.join(result['removed_attachments'])}"
         if result.get("ocr_pages"):
             extra += f", {result['ocr_pages']} scanned page(s) OCR'd"
         if result.get("pii"):
