@@ -10,6 +10,6 @@ Check redacted output before sharing it.
 - **Only US phone numbers are recognized.** International numbers and unusual extension formats are not detected.
 - **Detection does not find names or addresses.** Those still need to be entered as terms.
 - **OCR can miss text.** Scanned pages and images are only as good as Tesseract's reading of them: faint, skewed, low-resolution or handwritten text may not be recognized, and only English is installed by default.
-- **Images inside text pages are not OCR'd.** OCR runs on PDF pages with no text layer; on a page that has text, an embedded image (such as a scanned signature or stamp) is not searched.
+- **Images inside text pages are OCR'd.** On a page with a text layer, embedded images are searched too: each image is OCR'd and matches are blanked. Images smaller than 40 pixels on either side (icons, bullets, separators) are skipped, since each image adds an OCR pass. The result summary reports how many embedded images were OCR'd.
 - **Other hidden PDF content is not searched.** Comments and other annotations, form field values and file attachments are not checked for terms.
 - **Password-protected PDFs are not redacted.** They are reported as errors; remove the password first.

@@ -16,6 +16,11 @@ SUPPORTED_EXTS = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 OCR_DPI = 300  # resolution scanned PDF pages are rendered at for OCR
 OCR_TIMEOUT = 300  # seconds before Tesseract is abandoned on one page or image
 
+# Embedded images smaller than this on either side (in stored pixels) are not
+# OCR'd: icons, bullets and separators carry no searchable text, and each
+# image costs an OCR pass, so the cost should stay proportional to the search.
+MIN_EMBEDDED_IMAGE_DIMENSION = 40
+
 
 class RedactionError(Exception):
     """A file that cannot be redacted. Reported as an error, never as a skip."""
@@ -394,15 +399,116 @@ def _open_pdf(path):
     return doc
 
 
+def _embedded_image_matches(doc, page, terms: list[str], cancel_event, label: str, pii_kinds=()):
+    """OCR the embedded images on a page that already has a text layer.
+
+    A term or PII value visible only inside an embedded image (a scanned
+    signature, a stamp, a pasted screenshot of text) survives the text-layer
+    search, so each image above the size threshold gets its own OCR pass and
+    matches are mapped back to page coordinates through the image placement
+    transform. Returns (rects, matches, images_ocr, pii_counts) with rects in
+    page coordinates, or None if cancelled. Every rect returned here comes
+    from an embedded image, so the caller can tell them apart from text
+    matches. Each distinct image is OCR'd once however many times it is
+    placed; every placement gets the matches mapped through its own
+    transform. Images below the size threshold are skipped without an OCR
+    pass, and an image that cannot be extracted is logged and skipped.
+    """
+    import io
+
+    placements = page.get_image_info(xrefs=True)
+    if not placements:
+        return [], 0, 0, {}
+    by_xref = {}
+    for info in placements:
+        by_xref.setdefault(info["xref"], []).append(info)
+    todo = {
+        xref: infos
+        for xref, infos in by_xref.items()
+        if any(
+            info["width"] >= MIN_EMBEDDED_IMAGE_DIMENSION
+            and info["height"] >= MIN_EMBEDDED_IMAGE_DIMENSION
+            for info in infos
+        )
+    }
+    if not todo:
+        return [], 0, 0, {}
+    try:
+        import pytesseract  # noqa: F401
+    except ImportError:
+        logger.error(
+            "%s is a text page with embedded images and needs OCR, but pytesseract is not installed",
+            label,
+        )
+        raise RedactionError(MSG_NEEDS_TESSERACT) from None
+    rects, matches, images_ocr = [], 0, 0
+    pii_counts = {}
+    for xref, infos in todo.items():
+        if cancel_event.is_set():
+            return None
+        try:
+            raw = doc.extract_image(xref)
+        except Exception as e:
+            logger.warning("Cannot extract embedded image %d on %s: %s", xref, label, e)
+            continue
+        img = Image.open(io.BytesIO(raw["image"]))
+        if img.mode in ("RGBA", "LA", "PA"):
+            background = Image.new("RGB", img.size, "white")
+            background.paste(img, mask=img.split()[-1])
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        ocr_result = _ocr_matches(img, terms, cancel_event, pii_kinds)
+        if ocr_result is None:
+            return None
+        found, page_pii = ocr_result
+        images_ocr += 1
+        if not found:
+            continue
+        iw, ih = img.size
+        for info in infos:
+            # Placement transform maps the unit square to the placed image in
+            # unrotated page coordinates, so rotated placements map correctly.
+            matrix = fitz.Matrix(*info["transform"])
+            for match_label, boxes in found:
+                if match_label[0] == "term":
+                    logger.debug(
+                        "%s: term #%d matched OCR text in an embedded image (%d word box(es))",
+                        label,
+                        match_label[1],
+                        len(boxes),
+                    )
+                else:
+                    logger.debug(
+                        "%s: %s matched OCR text in an embedded image (%d word box(es))",
+                        label,
+                        pii.LABELS[match_label[1]],
+                        len(boxes),
+                    )
+                for x, y, w, h in boxes:
+                    p0 = fitz.Point(x / iw, y / ih) * matrix
+                    p1 = fitz.Point((x + w) / iw, (y + h) / ih) * matrix
+                    rects.append(tuple(fitz.Rect(p0, p1)))
+        # The term is visible once per placement, so each placement counts
+        # as its own match even though the image was OCR'd once.
+        matches += len(found) * len(infos)
+        for kind, count in page_pii.items():
+            pii_counts[kind] = pii_counts.get(kind, 0) + count * len(infos)
+    return rects, matches, images_ocr, pii_counts
+
+
 def _analyze_pages(doc, page_numbers, terms: list[str], cancel_event, label: str, pii_kinds=()):
     """Find everything to redact on the given pages, without changing the document.
 
     Pages whose words can't be found in the text layer (scans, outlined text,
-    unreadable text layers; see _page_needs_ocr) are OCR'd.
-    Returns ({page_number: [(x0, y0, x1, y1), ...]}, matches, ocr_pages,
-    pii_counts) with rects in page coordinates, or None if cancelled.
+    unreadable text layers; see _page_needs_ocr) are OCR'd whole. Pages with
+    a readable text layer get their embedded images OCR'd instead (see
+    _embedded_image_matches). Returns ({page_number: [(x0, y0, x1, y1), ...]},
+    {page_number: [(x0, y0, x1, y1), ...]} for the rects that came from
+    embedded images, matches, ocr_pages, images_ocr, pii_counts) with rects in
+    page coordinates, or None if cancelled.
     """
-    rects_by_page, matches, ocr_pages = {}, 0, 0
+    rects_by_page, image_rects_by_page, matches, ocr_pages, images_ocr = {}, {}, 0, 0, 0
     pii_counts = {}
     for pno in page_numbers:
         if cancel_event.is_set():
@@ -450,7 +556,8 @@ def _analyze_pages(doc, page_numbers, terms: list[str], cancel_event, label: str
             cuts = [_removal_strip(chars, f) or f for f in fitted]
             _check_no_collateral(chars, digital, cuts, pno)
             rects.extend(tuple(r) for r in fitted)
-        if _page_needs_ocr(page, page_text):
+        needs_ocr = _page_needs_ocr(page, page_text)
+        if needs_ocr:
             try:
                 import pytesseract  # noqa: F401
             except ImportError:
@@ -500,9 +607,21 @@ def _analyze_pages(doc, page_numbers, terms: list[str], cancel_event, label: str
             matches += len(found)
             for kind, count in page_pii.items():
                 pii_counts[kind] = pii_counts.get(kind, 0) + count
+        else:
+            embedded = _embedded_image_matches(doc, page, terms, cancel_event, label, pii_kinds)
+            if embedded is None:
+                return None
+            image_rects, image_matches, page_images_ocr, image_pii = embedded
+            if image_rects:
+                image_rects_by_page[pno] = [tuple(r) for r in image_rects]
+                rects.extend(image_rects)
+            matches += image_matches
+            images_ocr += page_images_ocr
+            for kind, count in image_pii.items():
+                pii_counts[kind] = pii_counts.get(kind, 0) + count
         if rects:
             rects_by_page[pno] = rects
-    return rects_by_page, matches, ocr_pages, pii_counts
+    return rects_by_page, image_rects_by_page, matches, ocr_pages, images_ocr, pii_counts
 
 
 def _write_redacted_pdf(
@@ -515,13 +634,24 @@ def _write_redacted_pdf(
     ocr_pages: int,
     pii_counts=None,
     pii_kinds=(),
+    images_ocr=0,
+    image_rects_by_page=None,
 ):
     """Apply the redactions and save. If nothing matched anywhere, write nothing."""
     for pno, rects in rects_by_page.items():
         page = doc[pno]
         full = [fitz.Rect(r) for r in rects]
         chars = [] if _page_needs_ocr(page) else _page_chars(page)
-        cuts = [_removal_strip(chars, r) or r for r in full] if chars else full
+        # Rects from embedded images take the full rect as their cut: the
+        # match is in the image pixels, not the text layer, so narrowing the
+        # cut to a text strip would leave the image text visible.
+        image_set = {tuple(r) for r in (image_rects_by_page or {}).get(pno, [])}
+        cuts = []
+        for r in full:
+            if tuple(r) in image_set or not chars:
+                cuts.append(r)
+            else:
+                cuts.append(_removal_strip(chars, r) or r)
         for cut in cuts:
             page.add_redact_annot(cut, fill=False)
         # Remove the text and blank the image pixels under each cut, not just cover them
@@ -537,6 +667,8 @@ def _write_redacted_pdf(
     result = {"matches": matches, "pages": len(doc)}
     if ocr_pages:
         result["ocr_pages"] = ocr_pages
+    if images_ocr:
+        result["images_ocr"] = images_ocr
     if metadata_matches:
         result["metadata_matches"] = metadata_matches
     if counts:
@@ -577,7 +709,7 @@ def _redact_pdf(input_path: Path, terms: list[str], output_path: Path, cancel_ev
         if analysis is None:
             logger.info("Cancelled while searching %s", input_path)
             return None, "cancelled"
-        rects_by_page, matches, ocr_pages, pii_counts = analysis
+        rects_by_page, image_rects_by_page, matches, ocr_pages, images_ocr, pii_counts = analysis
         return _write_redacted_pdf(
             doc,
             rects_by_page,
@@ -588,6 +720,8 @@ def _redact_pdf(input_path: Path, terms: list[str], output_path: Path, cancel_ev
             ocr_pages,
             pii_counts,
             pii_kinds,
+            images_ocr,
+            image_rects_by_page,
         ), None
     except RedactionError as e:
         return None, str(e)
@@ -704,6 +838,8 @@ def _file_info(input_path, output_path, result, err, had_previous_output):
             extra += f", {result['metadata_matches']} in metadata/bookmarks"
         if result.get("ocr_pages"):
             extra += f", {result['ocr_pages']} scanned page(s) OCR'd"
+        if result.get("images_ocr"):
+            extra += f", {result['images_ocr']} embedded image(s) OCR'd"
         if result.get("pii"):
             extra += f", {_describe_pii_counts(result['pii'])}"
         logger.info(
