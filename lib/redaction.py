@@ -357,6 +357,64 @@ def _hidden_matches(doc, terms: list[str], pii_kinds=()):
     return matches, pii_counts
 
 
+def _annot_widget_matches(doc, terms: list[str], pii_kinds=()):
+    """Terms and PII found in annotation contents and text field values.
+
+    Returns (matches, pii_counts, annots, widgets): annots holds the
+    (page, annot) pairs whose content matches, widgets the (page, widget)
+    pairs for text fields whose value matches. Only text widgets are
+    collected: other field types have no free-text value to clear.
+    """
+    matches = 0
+    pii_counts = {}
+    annots = []
+    widgets = []
+    for page in doc:
+        for annot in page.annots():
+            content = annot.info.get("content") or ""
+            if not content:
+                continue
+            count = sum(content.lower().count(term.lower()) for term in terms)
+            found_pii = list(pii.find_pii(content, pii_kinds))
+            if count or found_pii:
+                matches += count
+                for match in found_pii:
+                    pii_counts[match.kind] = pii_counts.get(match.kind, 0) + 1
+                annots.append((page, annot))
+        for widget in page.widgets():
+            if widget.field_type != fitz.PDF_WIDGET_TYPE_TEXT:
+                continue
+            value = widget.field_value or ""
+            if not value:
+                continue
+            count = sum(value.lower().count(term.lower()) for term in terms)
+            found_pii = list(pii.find_pii(value, pii_kinds))
+            if count or found_pii:
+                matches += count
+                for match in found_pii:
+                    pii_counts[match.kind] = pii_counts.get(match.kind, 0) + 1
+                widgets.append((page, widget))
+    return matches, pii_counts, annots, widgets
+
+
+def _clear_annot_widget_matches(doc, annots, widgets):
+    """Delete matched annotations and clear matched text field values.
+
+    Deleting a matched annotation is cleaner than editing its content, since
+    a blacked-out sticky note still reveals where a note was. The widget
+    setter ignores empty values, so the value is first set to a single space
+    (which regenerates a blank appearance) and the stored value and the
+    appearance are then dropped from the widget object.
+    """
+    for page, annot in annots:
+        page.delete_annot(annot)
+    for _page, widget in widgets:
+        widget.field_value = " "
+        widget.update()
+        doc.xref_set_key(widget.xref, "V", "null")
+        doc.xref_set_key(widget.xref, "AP", "null")
+
+
 def _attachment_matches(doc, terms: list[str], pii_kinds=()):
     """Count terms and PII found in embedded file attachments.
 
@@ -686,6 +744,7 @@ def _write_redacted_pdf(
             page.add_redact_annot(r, fill=(0, 0, 0))
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS, text=fitz.PDF_REDACT_TEXT_NONE)
     metadata_matches, metadata_pii = _hidden_matches(doc, terms, pii_kinds)
+    annot_matches, annot_pii, annots, widgets = _annot_widget_matches(doc, terms, pii_kinds)
     counts = dict(pii_counts or {})
     for kind, count in metadata_pii.items():
         counts[kind] = counts.get(kind, 0) + count
@@ -694,6 +753,8 @@ def _write_redacted_pdf(
     )
     for kind, count in attachment_pii.items():
         counts[kind] = counts.get(kind, 0) + count
+    for kind, count in annot_pii.items():
+        counts[kind] = counts.get(kind, 0) + count
     result = {"matches": matches, "pages": len(doc)}
     if ocr_pages:
         result["ocr_pages"] = ocr_pages
@@ -701,13 +762,21 @@ def _write_redacted_pdf(
         result["images_ocr"] = images_ocr
     if metadata_matches:
         result["metadata_matches"] = metadata_matches
+    if annot_matches:
+        result["annotation_matches"] = annot_matches
     if attachment_matches:
         result["attachment_matches"] = attachment_matches
     if removed_attachments:
         result["removed_attachments"] = removed_attachments
     if counts:
         result["pii"] = counts
-    if matches == 0 and metadata_matches == 0 and attachment_matches == 0 and not counts:
+    if (
+        matches == 0
+        and metadata_matches == 0
+        and annot_matches == 0
+        and attachment_matches == 0
+        and not counts
+    ):
         return {**result, "skipped": True}
     # Properties, XMP metadata and bookmarks can repeat sensitive text: clear them
     bookmarks = len(doc.get_toc())
@@ -715,6 +784,7 @@ def _write_redacted_pdf(
     doc.del_xml_metadata()
     doc.set_toc([])
     logger.debug("%s: cleared document metadata and %d bookmark(s)", label, bookmarks)
+    _clear_annot_widget_matches(doc, annots, widgets)
     # A matching attachment is removed whole: redacting inside it is out of scope
     for name in removed_attachments:
         doc.embfile_del(name)
@@ -874,6 +944,8 @@ def _file_info(input_path, output_path, result, err, had_previous_output):
         extra = ""
         if result.get("metadata_matches"):
             extra += f", {result['metadata_matches']} in metadata/bookmarks"
+        if result.get("annotation_matches"):
+            extra += f", {result['annotation_matches']} in annotations/form fields"
         if result.get("removed_attachments"):
             extra += f", removed attachment(s): {', '.join(result['removed_attachments'])}"
         if result.get("ocr_pages"):

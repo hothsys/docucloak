@@ -177,6 +177,29 @@ def test_skipped_file_keeps_its_metadata_untouched(tmp_path):
     assert result["skipped"] and src.read_bytes() == before
 
 
+# ─── Hidden content: annotations and form field values (issue #21) ─────────────
+
+
+def pdf_with_annot_and_field(path, page_lines, annot_text=None, field_value=None):
+    """A PDF with a sticky-note annotation and a text form field on page 1."""
+    make_pdf(path, [page_lines])
+    doc = fitz.open(str(path))
+    page = doc[0]
+    if annot_text is not None:
+        page.add_text_annot((72, 200), annot_text, icon="Note")
+    if field_value is not None:
+        widget = fitz.Widget()
+        widget.field_name = "full_name"
+        widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+        widget.field_value = field_value
+        widget.rect = fitz.Rect(72, 250, 300, 270)
+        widget.text_fontsize = 12
+        page.add_widget(widget)
+    doc.saveIncr()
+    doc.close()
+    return path
+
+
 # ─── Embedded file attachments ───────────────────────────────────────────────
 
 
@@ -189,6 +212,82 @@ def pdf_with_attachment(path, page_lines, attachments):
     doc.saveIncr()
     doc.close()
     return path
+
+
+def test_annotation_and_field_matches_produce_cleaned_copy(tmp_path):
+    src = pdf_with_annot_and_field(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        annot_text="Alice Smith",
+        field_value="Alice Smith",
+    )
+    assert raw_pdf_contains(src, "Alice Smith"), "sanity check: the input does contain it"
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["Alice Smith"], out)
+    assert err is None
+    # matches is 1 because the field value also appears as page text through
+    # its appearance; annotation_matches counts the annot and the field value
+    assert result == {"matches": 1, "pages": 1, "annotation_matches": 2}
+    doc = fitz.open(str(out))
+    assert [a.info.get("content") for a in doc[0].annots()] == []
+    assert [(w.field_name, w.field_value) for w in doc[0].widgets()] == [("full_name", "")]
+    doc.close()
+    assert "Alice" not in pdf_text(out)
+    assert not raw_pdf_contains(out, "Alice Smith")
+
+
+def test_unmatched_annotation_and_field_are_kept(tmp_path):
+    src = pdf_with_annot_and_field(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        annot_text="Just a reminder",
+        field_value="John Doe",
+    )
+    before = src.read_bytes()
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["not anywhere"], out)
+    assert err is None and result["skipped"]
+    assert not out.exists()
+    assert src.read_bytes() == before
+    doc = fitz.open(str(src))
+    assert [a.info.get("content") for a in doc[0].annots()] == ["Just a reminder"]
+    assert [(w.field_name, w.field_value) for w in doc[0].widgets()] == [("full_name", "John Doe")]
+    doc.close()
+
+
+def test_only_the_matching_annotation_is_deleted(tmp_path):
+    src = pdf_with_annot_and_field(
+        tmp_path / "a.pdf", ["Nothing sensitive on the page"], annot_text="Alice Smith"
+    )
+    doc = fitz.open(str(src))
+    doc[0].add_text_annot((72, 300), "Just a reminder", icon="Note")
+    doc.saveIncr()
+    doc.close()
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["Alice Smith"], out)
+    assert err is None and result == {"matches": 0, "pages": 1, "annotation_matches": 1}
+    doc = fitz.open(str(out))
+    assert [a.info.get("content") for a in doc[0].annots()] == ["Just a reminder"]
+    doc.close()
+    assert not raw_pdf_contains(out, "Alice Smith")
+
+
+def test_pii_in_annotation_triggers_cleaned_copy(tmp_path):
+    src = pdf_with_annot_and_field(
+        tmp_path / "a.pdf",
+        ["Nothing sensitive on the page"],
+        annot_text="Customer SSN 123-45-6789",
+    )
+    out = tmp_path / "out.pdf"
+    result, err = _redact_pdf(src, [], out, threading.Event(), (pii.SSN,))
+    assert err is None
+    # Like metadata_matches, annotation_matches counts terms only; the PII
+    # hit is recorded in pii, and the annotation is still deleted
+    assert result == {"matches": 0, "pages": 1, "pii": {pii.SSN: 1}}
+    doc = fitz.open(str(out))
+    assert [a.info.get("content") for a in doc[0].annots()] == []
+    doc.close()
+    assert not raw_pdf_contains(out, "123-45-6789")
 
 
 def test_term_only_in_attachment_is_removed_and_copy_produced(tmp_path):

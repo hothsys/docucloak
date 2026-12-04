@@ -11,6 +11,6 @@ Check redacted output before sharing it.
 - **Detection does not find names or addresses.** Those still need to be entered as terms.
 - **OCR can miss text.** Scanned pages and images are only as good as Tesseract's reading of them: faint, skewed, low-resolution or handwritten text may not be recognized, and only English is installed by default.
 - **Images inside text pages are OCR'd.** On a page with a text layer, embedded images are searched too: each image is OCR'd and matches are blanked. Images smaller than 40 pixels on either side (icons, bullets, separators) are skipped, since each image adds an OCR pass. The result summary reports how many embedded images were OCR'd.
-- **Other hidden PDF content is not searched.** Comments and other annotations and form field values are not checked for terms.
+- **Comments and annotations are searched, as are form field values.** A matching annotation is deleted and a matching field value is cleared.
 - **File attachments are searched, and a matching one is removed.** When a term or detected PII value appears inside an embedded file, that attachment is removed from the redacted copy and named in the results. Redacting inside an attached file is not supported. Text inside compressed attachments (zip, Office files, attached PDFs) is not found, so those attachments are kept.
 - **Password-protected PDFs are not redacted.** They are reported as errors; remove the password first.
