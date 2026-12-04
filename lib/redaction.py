@@ -399,7 +399,10 @@ def _clear_annot_widget_matches(doc, annots, widgets):
     a blacked-out sticky note still reveals where a note was. The widget
     setter ignores empty values, so the value is first set to a single space
     (which regenerates a blank appearance) and the stored value and the
-    appearance are then dropped from the widget object.
+    appearance are then dropped from the widget object. PyMuPDF 2.2 keeps
+    the field's value on a parent field node instead of the widget itself,
+    so the parent's /V is cleared too; without that the cleared field reads
+    back as a single space instead of empty.
     """
     for page, annot in annots:
         page.delete_annot(annot)
@@ -408,6 +411,9 @@ def _clear_annot_widget_matches(doc, annots, widgets):
         widget.update()
         doc.xref_set_key(widget.xref, "V", "null")
         doc.xref_set_key(widget.xref, "AP", "null")
+        parent = doc.xref_get_key(widget.xref, "Parent")
+        if parent[0] == "xref":
+            doc.xref_set_key(int(parent[1].split()[0]), "V", "null")
 
 
 def _attachment_matches(doc, terms: list[str], pii_kinds=()):
