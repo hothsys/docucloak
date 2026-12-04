@@ -560,6 +560,169 @@ def test_real_ocr_scanned_image_pixels_are_removed_not_covered(tmp_path):
         assert "Alice" not in text and "Smith" not in text
 
 
+# ─── Embedded images on text pages are OCR'd (issue #26) ─────────────────────
+# _page_needs_ocr is False for a page with a readable text layer, so an image
+# embedded in it (a scanned signature, a stamp, a pasted screenshot of text)
+# was never searched. Embedded images above the size threshold now get their
+# own OCR pass, with matches mapped back through the placement transform.
+
+
+def word_image(word, width=400, height=100):
+    """PNG bytes of a word drawn as pixels, like a pasted screenshot of text."""
+    import io
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.new("RGB", (width, height), "white")
+    ImageDraw.Draw(img).text((20, 25), word, fill="black", font=ImageFont.load_default(size=40))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def text_page_with_images(path, lines, images):
+    """A PDF with a text layer plus embedded images: (rect, png bytes) each."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    y = 72
+    for line in lines:
+        page.insert_text((72, y), line, fontsize=12)
+        y += 30
+    for rect, data in images:
+        page.insert_image(fitz.Rect(*rect), stream=data)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+@pytest.fixture
+def fake_embedded_ocr(monkeypatch):
+    """Stub OCR returning one word box, in the embedded image's pixel coordinates."""
+    import pytesseract
+
+    calls = []
+
+    def fake(img, output_type=None, **kw):
+        calls.append(img.size)
+        return {
+            "text": ["SECRET"],
+            "left": [20],
+            "top": [20],
+            "width": [240],
+            "height": [40],
+            "block_num": [1],
+            "par_num": [1],
+            "line_num": [1],
+        }
+
+    monkeypatch.setattr(pytesseract, "image_to_data", fake)
+    return calls
+
+
+def test_term_only_in_embedded_image_is_redacted(tmp_path, fake_embedded_ocr):
+    src = text_page_with_images(
+        tmp_path / "in.pdf",
+        ["Regular text on this page"],
+        [((72, 150, 472, 250), word_image("SECRET"))],
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["SECRET"], out)
+    assert err is None and result == {"matches": 1, "pages": 1, "images_ocr": 1}
+    assert fake_embedded_ocr == [(400, 100)]
+    # The black box covers the word's box mapped through the placement rect
+    assert dark_fraction(out, fitz.Rect(110, 175, 300, 205)) > 0.9
+    assert dark_fraction(out, fitz.Rect(340, 170, 460, 205)) < 0.1
+    assert "Regular text on this page" in pdf_text(out)
+
+
+def test_tiny_embedded_image_is_skipped(tmp_path, fake_embedded_ocr):
+    src = text_page_with_images(
+        tmp_path / "in.pdf",
+        ["Regular text on this page"],
+        [((72, 300, 82, 310), word_image("SECRET", width=10, height=10))],
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["SECRET"], out)
+    assert err is None and result == {"matches": 0, "pages": 1, "skipped": True}
+    assert fake_embedded_ocr == [], "no OCR pass for an icon-sized image"
+    assert not out.exists()
+
+
+def test_each_embedded_image_is_ocrd_and_counted(tmp_path, fake_embedded_ocr):
+    src = text_page_with_images(
+        tmp_path / "in.pdf",
+        ["Regular text on this page"],
+        [
+            ((72, 150, 472, 250), word_image("SECRET")),
+            ((72, 300, 372, 400), word_image("SECRET", width=300, height=80)),
+        ],
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["SECRET"], out)
+    assert err is None
+    assert result == {"matches": 2, "pages": 1, "images_ocr": 2}
+    assert len(fake_embedded_ocr) == 2
+    assert dark_fraction(out, fitz.Rect(110, 175, 300, 205)) > 0.9
+    assert dark_fraction(out, fitz.Rect(110, 325, 300, 355)) > 0.9
+
+
+def test_same_image_placed_twice_is_ocrd_once(tmp_path, fake_embedded_ocr):
+    data = word_image("SECRET")
+    src = text_page_with_images(
+        tmp_path / "in.pdf",
+        ["Regular text on this page"],
+        [((72, 150, 472, 250), data), ((72, 300, 472, 400), data)],
+    )
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["SECRET"], out)
+    assert err is None
+    assert result == {"matches": 2, "pages": 1, "images_ocr": 1}
+    assert len(fake_embedded_ocr) == 1, "one OCR pass however many placements"
+    assert dark_fraction(out, fitz.Rect(110, 175, 300, 205)) > 0.9
+    assert dark_fraction(out, fitz.Rect(110, 325, 300, 355)) > 0.9
+
+
+def test_text_page_without_embedded_images_reports_nothing_ocrd(
+    sample_pdf, tmp_path, fake_embedded_ocr
+):
+    out = tmp_path / "out.pdf"
+    result, err = run(sample_pdf, ["John Doe"], out)
+    assert err is None and result == {"matches": 1, "pages": 1}
+    assert fake_embedded_ocr == []
+
+
+@needs_tesseract
+def test_real_ocr_redacts_embedded_image(tmp_path):
+    src = text_page_with_images(
+        tmp_path / "in.pdf",
+        ["Regular text on this page", "Balance due 42.00"],
+        [((72, 150, 472, 250), word_image("SECRET"))],
+    )
+    assert "SECRET" in ocr_pdf(src), "sanity check: OCR reads the embedded image"
+    out = tmp_path / "out.pdf"
+    result, err = run(src, ["SECRET"], out)
+    assert err is None and result == {"matches": 1, "pages": 1, "images_ocr": 1}
+    text = ocr_pdf(out)
+    assert "SECRET" not in text
+    assert "Regular text" in text and "Balance due" in text
+
+
+@needs_tesseract
+def test_real_ocr_finds_pii_in_embedded_image(tmp_path):
+    from lib import pii
+
+    src = text_page_with_images(
+        tmp_path / "in.pdf",
+        ["Regular text on this page"],
+        [((72, 150, 472, 250), word_image("123-45-6789"))],
+    )
+    out = tmp_path / "out.pdf"
+    result, err = _redact_pdf(src, [], out, threading.Event(), pii_kinds=(pii.SSN,))
+    assert err is None and result["images_ocr"] == 1 and result["matches"] >= 1
+    assert "6789" not in ocr_pdf(out)
+
+
 # ─── Unreadable text layers (fonts without a character map) ────────────────────
 # Real case: a statement whose fonts were embedded without a character map. The
 # page shows normal text, but extraction returns control codes, so search found

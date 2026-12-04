@@ -181,7 +181,17 @@ def _task_analyze(job_id, input_path, page_numbers, terms, pii_kinds):
 
 
 def _task_finalize(
-    job_id, input_path, output_path, terms, rects_by_page, matches, ocr_pages, pii_counts, pii_kinds
+    job_id,
+    input_path,
+    output_path,
+    terms,
+    rects_by_page,
+    matches,
+    ocr_pages,
+    pii_counts,
+    pii_kinds,
+    image_rects_by_page,
+    images_ocr,
 ):
     input_path, output_path = Path(input_path), Path(output_path)
     if jobs._JobCancel(job_id).is_set():
@@ -198,6 +208,8 @@ def _task_finalize(
             ocr_pages,
             pii_counts,
             pii_kinds,
+            images_ocr,
+            image_rects_by_page,
         )
     finally:
         doc.close()
@@ -482,8 +494,10 @@ def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
             state[fp] = {
                 "pending": sum(1 for t in plan if t[0] == "analyze"),
                 "rects": {},
+                "image_rects": {},
                 "matches": 0,
                 "ocr_pages": 0,
+                "images_ocr": 0,
                 "pii": {},
                 "failed": False,
                 "pages": sv["pages"] if sv["kind"] != "image" else 1,
@@ -537,6 +551,8 @@ def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
                 st["ocr_pages"],
                 st["pii"],
                 pii_kinds,
+                st["image_rects"],
+                st["images_ocr"],
             )
 
         # 3. Schedule
@@ -598,10 +614,12 @@ def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
                 if st["failed"] or out is None:  # file already failed, or task saw the cancel
                     continue
                 if task["kind"] == "analyze":
-                    rects, matches, ocr_pages, pii_counts = out
+                    rects, image_rects, matches, ocr_pages, images_ocr, pii_counts = out
                     st["rects"].update(rects)
+                    st["image_rects"].update(image_rects)
                     st["matches"] += matches
                     st["ocr_pages"] += ocr_pages
+                    st["images_ocr"] += images_ocr
                     for kind, count in pii_counts.items():
                         st["pii"][kind] = st["pii"].get(kind, 0) + count
                     st["pending"] -= 1
