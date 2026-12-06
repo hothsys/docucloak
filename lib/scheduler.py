@@ -425,37 +425,55 @@ class _Progress:
             return makespan
 
 
-def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
-    """Survey, plan and run one redaction job. Runs on the 'redaction-job' thread."""
-    started = time.time()
-    progress = cancel.progress = _Progress(WORKERS)
-    jobs._set_active_job(job_id)
-    # Each detector costs about as much as one term search on a text page.
-    work_terms = len(terms) + len(pii_kinds)
+class _JobRun:
+    """State and stages of one redaction job: survey, plan, schedule, finish."""
 
-    def record(info):
+    def __init__(self, job_id, cancel, files, output_for, terms, pii_kinds):
+        self.job_id = job_id
+        self.cancel = cancel
+        self.files = files
+        self.output_for = output_for
+        self.terms = terms
+        self.pii_kinds = pii_kinds
+        self.started = time.time()
+        self.progress = cancel.progress = _Progress(WORKERS)
+        jobs._set_active_job(job_id)
+        # Each detector costs about as much as one term search on a text page.
+        self.work_terms = len(terms) + len(pii_kinds)
+        self.seq = itertools.count()
+        self.queue = []  # heap of (rank, -cost, seq, task): rank 0 = finalize, so it goes first
+        self.express = []  # heap of (cost, seq, task): cheap whole files, smallest first
+        self.state = {}
+        self.inflight = {}
+        self.pool = None
+
+    # -- job state, guarded so a stale job never writes into a newer one --
+
+    def record(self, info):
         with jobs._job_lock:
-            if jobs.job_state["cancel"] is not cancel:
+            if jobs.job_state["cancel"] is not self.cancel:
                 return
             jobs.job_state["results"].append(info)
             jobs.job_state["errors"].append(info.get("error"))
         jobs._update_job(1)
 
-    def add_pages(n):
+    def add_pages(self, n):
         with jobs._job_lock:
-            if jobs.job_state["cancel"] is cancel:
+            if jobs.job_state["cancel"] is self.cancel:
                 jobs.job_state["pages_done"] += n
 
-    try:
-        # 1. Survey
+    # -- 1. Survey --
+
+    def survey(self):
+        """Survey every file. Returns the surveys, or None if the job was cancelled."""
         surveys = []
-        for fp in files:
-            if cancel.is_set():
-                return
-            surveys.append(_survey_file(fp, work_terms))
+        for fp in self.files:
+            if self.cancel.is_set():
+                return None
+            surveys.append(_survey_file(fp, self.work_terms))
         summary = _summarize_survey(surveys)
         with jobs._job_lock:
-            if jobs.job_state["cancel"] is cancel:
+            if jobs.job_state["cancel"] is self.cancel:
                 jobs.job_state.update(
                     phase="redacting",
                     survey=summary,
@@ -464,8 +482,8 @@ def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
                 )
         logger.info(
             "Surveyed %d file(s) in %.2fs: %s; %d PDF page(s), %d to OCR; using %d %s worker(s)",
-            len(files),
-            time.time() - started,
+            len(self.files),
+            time.time() - self.started,
             ", ".join(f"{n} {k}" for k, n in sorted(summary["counts"].items())) or "nothing",
             summary["pages"],
             summary["scan_pages"],
@@ -479,19 +497,18 @@ def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
             for sv in surveys:
                 if "error" not in sv and sv["kind"] in ("image", "scanned PDF", "mixed PDF"):
                     sv["error"] = redaction.MSG_NEEDS_TESSERACT
+        return surveys
 
-        # 2. Split into tasks
-        seq = itertools.count()
-        queue = []  # heap of (rank, -cost, seq, task): rank 0 = finalize, so it goes first
-        express = []  # heap of (cost, seq, task): cheap whole files, smallest first
-        state = {}
+    # -- 2. Split into tasks --
+
+    def plan(self, surveys):
         for sv in surveys:
             fp = sv["path"]
             if "error" in sv:
-                record(redaction._file_info(fp, output_for(fp), None, sv["error"], False))
+                self.record(redaction._file_info(fp, self.output_for(fp), None, sv["error"], False))
                 continue
-            plan = _plan_tasks(sv, work_terms)
-            state[fp] = {
+            plan = _plan_tasks(sv, self.work_terms)
+            self.state[fp] = {
                 "pending": sum(1 for t in plan if t[0] == "analyze"),
                 "rects": {},
                 "image_rects": {},
@@ -503,8 +520,8 @@ def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
                 "pages": sv["pages"] if sv["kind"] != "image" else 1,
                 "finalize_id": ("finalize", fp),
             }
-            if state[fp]["pending"]:  # split: its final save is still to come
-                progress.add(
+            if self.state[fp]["pending"]:  # split: its final save is still to come
+                self.progress.add(
                     ("finalize", fp),
                     "finalize",
                     sv["pages"] * COST_FINALIZE_PER_PAGE
@@ -513,182 +530,224 @@ def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
                 )
             scan = set(sv["scan_pages"])
             for kind, pages, cost in plan:
-                task = {"kind": kind, "path": fp, "pages": pages, "tries": 0, "id": next(seq)}
+                task = {"kind": kind, "path": fp, "pages": pages, "tries": 0, "id": next(self.seq)}
                 if sv["kind"] == "image":
                     work = "image"
                 else:
                     work = "ocr" if any(p in scan for p in pages) else "text"
-                progress.add(task["id"], work, cost, fp)
+                self.progress.add(task["id"], work, cost, fp)
                 if kind == "file" and cost < EXPRESS_MAX_COST:
-                    heapq.heappush(express, (cost, next(seq), task))
+                    heapq.heappush(self.express, (cost, next(self.seq), task))
                 else:
-                    heapq.heappush(queue, (1, -cost, next(seq), task))
+                    heapq.heappush(self.queue, (1, -cost, next(self.seq), task))
 
-        def fail(fp, err):
-            st = state[fp]
-            if not st["failed"]:
-                st["failed"] = True
-                progress.drop_file(fp)
-                record(redaction._file_info(fp, output_for(fp), None, err, False))
+    def fail(self, fp, err):
+        st = self.state[fp]
+        if not st["failed"]:
+            st["failed"] = True
+            self.progress.drop_file(fp)
+            self.record(redaction._file_info(fp, self.output_for(fp), None, err, False))
 
-        def submit(pool, task):
-            fp = task["path"]
-            if task["kind"] == "file":
-                return pool.submit(
-                    _task_file, job_id, str(fp), str(output_for(fp)), terms, pii_kinds
-                )
-            if task["kind"] == "analyze":
-                return pool.submit(_task_analyze, job_id, str(fp), task["pages"], terms, pii_kinds)
-            st = state[fp]
-            return pool.submit(
-                _task_finalize,
-                job_id,
+    def submit(self, task):
+        fp = task["path"]
+        if task["kind"] == "file":
+            return self.pool.submit(
+                _task_file,
+                self.job_id,
                 str(fp),
-                str(output_for(fp)),
-                terms,
-                st["rects"],
-                st["matches"],
-                st["ocr_pages"],
-                st["pii"],
-                pii_kinds,
-                st["image_rects"],
-                st["images_ocr"],
+                str(self.output_for(fp)),
+                self.terms,
+                self.pii_kinds,
             )
+        if task["kind"] == "analyze":
+            return self.pool.submit(
+                _task_analyze, self.job_id, str(fp), task["pages"], self.terms, self.pii_kinds
+            )
+        st = self.state[fp]
+        return self.pool.submit(
+            _task_finalize,
+            self.job_id,
+            str(fp),
+            str(self.output_for(fp)),
+            self.terms,
+            st["rects"],
+            st["matches"],
+            st["ocr_pages"],
+            st["pii"],
+            self.pii_kinds,
+            st["image_rects"],
+            st["images_ocr"],
+        )
 
-        # 3. Schedule
-        pool = _get_pool()
-        inflight = {}
+    # -- 3. Schedule --
 
-        def next_task():
-            # Finalize tasks first; then keep one express task running; then largest first
-            if queue and queue[0][0] == 0:
-                return heapq.heappop(queue)[3]
-            if express and (not queue or not any(t.get("express") for t in inflight.values())):
-                task = heapq.heappop(express)[2]
-                task["express"] = True
-                return task
-            if queue:
-                return heapq.heappop(queue)[3]
-            return None
+    def next_task(self):
+        # Finalize tasks first; then keep one express task running; then largest first
+        if self.queue and self.queue[0][0] == 0:
+            return heapq.heappop(self.queue)[3]
+        if self.express and (
+            not self.queue or not any(t.get("express") for t in self.inflight.values())
+        ):
+            task = heapq.heappop(self.express)[2]
+            task["express"] = True
+            return task
+        if self.queue:
+            return heapq.heappop(self.queue)[3]
+        return None
 
-        while (queue or express or inflight) and not cancel.is_set():
-            while len(inflight) < WORKERS:
-                task = next_task()
-                if task is None:
-                    break
-                if state[task["path"]]["failed"]:
-                    continue
-                if task["kind"] != "finalize" and task["tries"] == 0:
-                    logger.debug(
-                        "Starting %s task for %s (%d page(s))",
-                        task["kind"],
-                        task["path"].name,
-                        len(task["pages"]),
-                    )
-                progress.start(task["id"])
-                inflight[submit(pool, task)] = task
-            if not inflight:
+    def start_ready(self):
+        """Fill the free workers with the next tasks."""
+        while len(self.inflight) < WORKERS:
+            task = self.next_task()
+            if task is None:
+                break
+            if self.state[task["path"]]["failed"]:
                 continue
-            done, _ = wait(inflight, timeout=0.25, return_when=FIRST_COMPLETED)
-            crashed = []
-            for fut in done:
-                if cancel.is_set():
-                    break  # don't record outcomes of a cancelled job
-                task = inflight.pop(fut)
-                fp, st = task["path"], state[task["path"]]
-                exc = fut.exception()
-                if not isinstance(exc, BrokenProcessPool):  # crashed tasks are retried below
-                    progress.finish(task["id"], ok=exc is None)
-                try:
-                    out = fut.result()
-                except BrokenProcessPool:
-                    crashed.append(task)
-                    continue
-                except redaction.RedactionError as e:
-                    fail(fp, str(e))
-                    continue
-                except Exception as e:
-                    logger.error("Redaction error for %s: %s", fp, e, exc_info=e)
-                    fail(fp, redaction.MSG_UNEXPECTED)
-                    continue
-                if st["failed"] or out is None:  # file already failed, or task saw the cancel
-                    continue
-                if task["kind"] == "analyze":
-                    rects, image_rects, matches, ocr_pages, images_ocr, pii_counts = out
-                    st["rects"].update(rects)
-                    st["image_rects"].update(image_rects)
-                    st["matches"] += matches
-                    st["ocr_pages"] += ocr_pages
-                    st["images_ocr"] += images_ocr
-                    for kind, count in pii_counts.items():
-                        st["pii"][kind] = st["pii"].get(kind, 0) + count
-                    st["pending"] -= 1
-                    add_pages(len(task["pages"]))
-                    if st["pending"] == 0:
-                        heapq.heappush(
-                            queue,
-                            (
-                                0,
-                                0,
-                                next(seq),
-                                {
-                                    "kind": "finalize",
-                                    "path": fp,
-                                    "pages": [],
-                                    "tries": 0,
-                                    "id": st["finalize_id"],
-                                },
-                            ),
-                        )
-                else:
-                    if task["kind"] == "file":
-                        add_pages(st["pages"])
-                    record(out)
-            if crashed:
-                # A worker process died (e.g. a malformed file crashed the PDF
-                # library); every task it was sharing the pool with fails too
-                for task in list(inflight.values()):
-                    crashed.append(task)
-                inflight.clear()
-                logger.warning(
-                    "A worker process crashed; restarting workers and retrying %d task(s)",
-                    len(crashed),
+            if task["kind"] != "finalize" and task["tries"] == 0:
+                logger.debug(
+                    "Starting %s task for %s (%d page(s))",
+                    task["kind"],
+                    task["path"].name,
+                    len(task["pages"]),
                 )
-                pool = _get_pool()
-                for task in crashed:
-                    task["tries"] += 1
-                    if task["tries"] >= 2:
-                        logger.error(
-                            "Giving up on %s: a worker process crashed on it twice", task["path"]
-                        )
-                        fail(task["path"], redaction.MSG_CRASHED)
-                    else:
-                        task.pop("express", None)
-                        progress.retry(task["id"])
-                        heapq.heappush(
-                            queue, (0 if task["kind"] == "finalize" else 1, 0, next(seq), task)
-                        )
-        if cancel.is_set():
-            for fut in inflight:
+            self.progress.start(task["id"])
+            self.inflight[self.submit(task)] = task
+
+    def apply_result(self, task, out):
+        """Fold one finished task's output into its file's state."""
+        fp, st = task["path"], self.state[task["path"]]
+        if st["failed"] or out is None:  # file already failed, or task saw the cancel
+            return
+        if task["kind"] == "analyze":
+            rects, image_rects, matches, ocr_pages, images_ocr, pii_counts = out
+            st["rects"].update(rects)
+            st["image_rects"].update(image_rects)
+            st["matches"] += matches
+            st["ocr_pages"] += ocr_pages
+            st["images_ocr"] += images_ocr
+            for kind, count in pii_counts.items():
+                st["pii"][kind] = st["pii"].get(kind, 0) + count
+            st["pending"] -= 1
+            self.add_pages(len(task["pages"]))
+            if st["pending"] == 0:
+                heapq.heappush(
+                    self.queue,
+                    (
+                        0,
+                        0,
+                        next(self.seq),
+                        {
+                            "kind": "finalize",
+                            "path": fp,
+                            "pages": [],
+                            "tries": 0,
+                            "id": st["finalize_id"],
+                        },
+                    ),
+                )
+        else:
+            if task["kind"] == "file":
+                self.add_pages(st["pages"])
+            self.record(out)
+
+    def collect_done(self, done):
+        """Handle finished futures. Returns the tasks whose worker process crashed."""
+        crashed = []
+        for fut in done:
+            if self.cancel.is_set():
+                break  # don't record outcomes of a cancelled job
+            task = self.inflight.pop(fut)
+            fp = task["path"]
+            exc = fut.exception()
+            if not isinstance(exc, BrokenProcessPool):  # crashed tasks are retried
+                self.progress.finish(task["id"], ok=exc is None)
+            try:
+                out = fut.result()
+            except BrokenProcessPool:
+                crashed.append(task)
+                continue
+            except redaction.RedactionError as e:
+                self.fail(fp, str(e))
+                continue
+            except Exception as e:
+                logger.error("Redaction error for %s: %s", fp, e, exc_info=e)
+                self.fail(fp, redaction.MSG_UNEXPECTED)
+                continue
+            self.apply_result(task, out)
+        return crashed
+
+    def retry_crashed(self, crashed):
+        # A worker process died (e.g. a malformed file crashed the PDF
+        # library); every task it was sharing the pool with fails too
+        for task in list(self.inflight.values()):
+            crashed.append(task)
+        self.inflight.clear()
+        logger.warning(
+            "A worker process crashed; restarting workers and retrying %d task(s)",
+            len(crashed),
+        )
+        self.pool = _get_pool()
+        for task in crashed:
+            task["tries"] += 1
+            if task["tries"] >= 2:
+                logger.error("Giving up on %s: a worker process crashed on it twice", task["path"])
+                self.fail(task["path"], redaction.MSG_CRASHED)
+            else:
+                task.pop("express", None)
+                self.progress.retry(task["id"])
+                heapq.heappush(
+                    self.queue, (0 if task["kind"] == "finalize" else 1, 0, next(self.seq), task)
+                )
+
+    def schedule(self):
+        self.pool = _get_pool()
+        while (self.queue or self.express or self.inflight) and not self.cancel.is_set():
+            self.start_ready()
+            if not self.inflight:
+                continue
+            done, _ = wait(self.inflight, timeout=0.25, return_when=FIRST_COMPLETED)
+            crashed = self.collect_done(done)
+            if crashed:
+                self.retry_crashed(crashed)
+        if self.cancel.is_set():
+            for fut in self.inflight:
                 fut.cancel()
-            wait(inflight, timeout=30)
-    finally:
+            wait(self.inflight, timeout=30)
+
+    # -- Finish --
+
+    def finish(self):
         with jobs._job_lock:
-            results = list(jobs.job_state["results"]) if jobs.job_state["cancel"] is cancel else []
+            results = (
+                list(jobs.job_state["results"]) if jobs.job_state["cancel"] is self.cancel else []
+            )
         redacted = sum(1 for r in results if r.get("path"))
         skipped = sum(1 for r in results if (r.get("result") or {}).get("skipped"))
         failed = sum(1 for r in results if r.get("error"))
         logger.info(
             "Redaction job finished in %.1fs: %d redacted, %d skipped (no matches), %d failed%s",
-            time.time() - started,
+            time.time() - self.started,
             redacted,
             skipped,
             failed,
-            " (cancelled)" if cancel.is_set() else "",
+            " (cancelled)" if self.cancel.is_set() else "",
         )
-        progress.end()
+        self.progress.end()
         with jobs._job_lock:
-            if jobs.job_state["cancel"] is cancel:
-                jobs.job_state["elapsed"] = round(progress.elapsed(), 1)
-        jobs._finish_job(cancel)
+            if jobs.job_state["cancel"] is self.cancel:
+                jobs.job_state["elapsed"] = round(self.progress.elapsed(), 1)
+        jobs._finish_job(self.cancel)
         _schedule_idle_shutdown()
+
+
+def _run_job(job_id, cancel, files, output_for, terms, pii_kinds=()):
+    """Survey, plan and run one redaction job. Runs on the 'redaction-job' thread."""
+    run = _JobRun(job_id, cancel, files, output_for, terms, pii_kinds)
+    try:
+        surveys = run.survey()
+        if surveys is None:
+            return
+        run.plan(surveys)
+        run.schedule()
+    finally:
+        run.finish()
