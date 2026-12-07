@@ -127,157 +127,11 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         if path == "/redact":
-            terms_raw = payload.get("terms", "")
-            terms_file_content = payload.get("terms_file_content", "")
-            terms_file_path = payload.get("terms_file_path", "").strip()
-            input_dir = payload.get("input_dir", "")
-            output_dir = payload.get("output_dir", "")
-            raw_pii_kinds = payload.get("pii_kinds") or ()
-            if isinstance(raw_pii_kinds, str):
-                raw_pii_kinds = (raw_pii_kinds,)
-            pii_kinds = tuple(dict.fromkeys(k for k in raw_pii_kinds if k in pii.PII_TYPES))
-            logger.info(
-                "Start Redaction clicked: input directory=%r, output directory=%r, terms file=%r",
-                input_dir,
-                output_dir,
-                terms_file_path,
-            )
-            logger.info(
-                "Automatic PII detection: %s", ", ".join(pii.LABELS[k] for k in pii_kinds) or "off"
-            )
-            text_terms = term_utils._parse_terms(terms_raw)
-            # Only counts are logged; the terms themselves are sensitive.
-            logger.info("Terms from the text field: %d", len(text_terms))
-            if terms_file_path:
-                # Read the terms file from disk on every request so edits made
-                # between runs are always picked up.
-                terms_file_path = os.path.expanduser(terms_file_path)
-                try:
-                    with open(terms_file_path, encoding="utf-8-sig", errors="ignore") as f:
-                        file_text = f.read()
-                except OSError as e:
-                    logger.error("Cannot read terms file %s: %s", terms_file_path, e)
-                    self._json_response(
-                        {
-                            "error": "The terms file couldn't be read. Check that it still exists at that location, or choose it again."
-                        },
-                        400,
-                    )
-                    return
-                file_terms = term_utils._parse_terms(file_text)
-                logger.info(
-                    "Read terms file %s from disk: %d term(s)", terms_file_path, len(file_terms)
-                )
-                terms_file_content = (
-                    file_text + "\n" + terms_file_content if terms_file_content else file_text
-                )
-            combined_raw = terms_raw
-            if terms_file_content and terms_file_content.strip():
-                combined_raw = (
-                    terms_raw + "\n" + terms_file_content if terms_raw else terms_file_content
-                )
-            terms = term_utils._parse_terms(combined_raw)
-            if not terms:
-                default_terms_path = os.path.join(config.APP_DIR, "redact_terms.txt")
-                if os.path.isfile(default_terms_path):
-                    try:
-                        with open(default_terms_path, encoding="utf-8", errors="ignore") as f:
-                            combined_raw = f.read()
-                        terms = term_utils._parse_terms(combined_raw)
-                        logger.info("No terms supplied; using fallback file %s", default_terms_path)
-                    except Exception as e:
-                        logger.warning(
-                            "Could not read fallback terms file %s: %s", default_terms_path, e
-                        )
-            if not terms and not pii_kinds:
-                logger.warning("Redaction not started: no terms and no PII types provided")
-                self._json_response(
-                    {
-                        "error": "Enter at least one term to redact, choose a terms file, "
-                        "or choose something to find automatically."
-                    },
-                    400,
-                )
-                return
-            logger.info("Redaction terms in use: %d", len(terms))
-            if not input_dir or not os.path.isdir(input_dir):
-                logger.warning("Redaction not started: invalid input directory %r", input_dir)
-                self._json_response(
-                    {
-                        "error": "The input directory doesn't exist. Check the path, or click Browse to choose it."
-                    },
-                    400,
-                )
-                return
-            if not output_dir.strip():
-                logger.warning("Redaction not started: no output directory")
-                self._json_response({"error": "Choose an output directory."}, 400)
-                return
-            in_resolved = Path(input_dir).resolve()
-            out_resolved = Path(output_dir).expanduser().resolve()
-            if out_resolved == in_resolved:
-                logger.warning("Redaction not started: output directory is the input directory")
-                self._json_response(
-                    {
-                        "error": "Choose an output directory that's different from the input directory."
-                    },
-                    400,
-                )
-                return
-            if not os.path.exists(output_dir):
-                try:
-                    os.makedirs(output_dir, exist_ok=True)
-                    logger.info("Created output directory %s", output_dir)
-                except Exception as e:
-                    logger.error(
-                        "Redaction not started: cannot create output directory %s: %s",
-                        output_dir,
-                        e,
-                    )
-                    self._json_response(
-                        {
-                            "error": "The output directory couldn't be created. Check the path and that you're allowed to save files there."
-                        },
-                        400,
-                    )
-                    return
-            cancel = jobs._start_job()
-
-            # Collect files, skipping the output directory if it lives inside the input directory
-            files = []
-            for root, dirs, filenames in os.walk(input_dir):
-                root_path = Path(root).resolve()
-                if root_path == out_resolved or out_resolved in root_path.parents:
-                    dirs[:] = []
-                    continue
-                files.extend(
-                    root_path / fn
-                    for fn in sorted(filenames)
-                    if Path(fn).suffix.lower() in redaction.SUPPORTED_EXTS
-                )
-            with jobs._job_lock:
-                jobs.job_state["total"] = len(files)
-            logger.info("Found %d supported file(s) in %s", len(files), input_dir)
-            output_root = Path(output_dir).expanduser()
-
-            def output_for(fp):
-                # Mirror the input's subfolders so same-named files never collide
-                rel = fp.relative_to(in_resolved)
-                return output_root / rel.parent / (fp.stem + "_redacted" + fp.suffix)
-
-            threading.Thread(
-                target=scheduler._run_job,
-                args=(cancel.job_id, cancel, files, output_for, terms, pii_kinds),
-                name="redaction-job",
-                daemon=True,
-            ).start()
-            self._json_response({"status": "started", "files": len(files)})
+            self._post_redact(payload)
             return
 
         if path == "/cancel":
-            logger.info("Cancel clicked")
-            jobs._cancel_job()
-            self._json_response({"status": "cancelled"})
+            self._post_cancel()
             return
 
         if path == "/reveal":
@@ -287,6 +141,159 @@ class Handler(SimpleHTTPRequestHandler):
         logger.warning("Unknown POST %s", path)
         self.send_response(404)
         self.end_headers()
+
+    def _post_redact(self, payload):
+        """POST /redact: validate the inputs and start the redaction job."""
+        terms_raw = payload.get("terms", "")
+        terms_file_content = payload.get("terms_file_content", "")
+        terms_file_path = payload.get("terms_file_path", "").strip()
+        input_dir = payload.get("input_dir", "")
+        output_dir = payload.get("output_dir", "")
+        raw_pii_kinds = payload.get("pii_kinds") or ()
+        if isinstance(raw_pii_kinds, str):
+            raw_pii_kinds = (raw_pii_kinds,)
+        pii_kinds = tuple(dict.fromkeys(k for k in raw_pii_kinds if k in pii.PII_TYPES))
+        logger.info(
+            "Start Redaction clicked: input directory=%r, output directory=%r, terms file=%r",
+            input_dir,
+            output_dir,
+            terms_file_path,
+        )
+        logger.info(
+            "Automatic PII detection: %s", ", ".join(pii.LABELS[k] for k in pii_kinds) or "off"
+        )
+        text_terms = term_utils._parse_terms(terms_raw)
+        # Only counts are logged; the terms themselves are sensitive.
+        logger.info("Terms from the text field: %d", len(text_terms))
+        if terms_file_path:
+            # Read the terms file from disk on every request so edits made
+            # between runs are always picked up.
+            terms_file_path = os.path.expanduser(terms_file_path)
+            try:
+                with open(terms_file_path, encoding="utf-8-sig", errors="ignore") as f:
+                    file_text = f.read()
+            except OSError as e:
+                logger.error("Cannot read terms file %s: %s", terms_file_path, e)
+                self._json_response(
+                    {
+                        "error": "The terms file couldn't be read. Check that it still exists at that location, or choose it again."
+                    },
+                    400,
+                )
+                return
+            file_terms = term_utils._parse_terms(file_text)
+            logger.info(
+                "Read terms file %s from disk: %d term(s)", terms_file_path, len(file_terms)
+            )
+            terms_file_content = (
+                file_text + "\n" + terms_file_content if terms_file_content else file_text
+            )
+        combined_raw = terms_raw
+        if terms_file_content and terms_file_content.strip():
+            combined_raw = (
+                terms_raw + "\n" + terms_file_content if terms_raw else terms_file_content
+            )
+        terms = term_utils._parse_terms(combined_raw)
+        if not terms:
+            default_terms_path = os.path.join(config.APP_DIR, "redact_terms.txt")
+            if os.path.isfile(default_terms_path):
+                try:
+                    with open(default_terms_path, encoding="utf-8", errors="ignore") as f:
+                        combined_raw = f.read()
+                    terms = term_utils._parse_terms(combined_raw)
+                    logger.info("No terms supplied; using fallback file %s", default_terms_path)
+                except Exception as e:
+                    logger.warning(
+                        "Could not read fallback terms file %s: %s", default_terms_path, e
+                    )
+        if not terms and not pii_kinds:
+            logger.warning("Redaction not started: no terms and no PII types provided")
+            self._json_response(
+                {
+                    "error": "Enter at least one term to redact, choose a terms file, "
+                    "or choose something to find automatically."
+                },
+                400,
+            )
+            return
+        logger.info("Redaction terms in use: %d", len(terms))
+        if not input_dir or not os.path.isdir(input_dir):
+            logger.warning("Redaction not started: invalid input directory %r", input_dir)
+            self._json_response(
+                {
+                    "error": "The input directory doesn't exist. Check the path, or click Browse to choose it."
+                },
+                400,
+            )
+            return
+        if not output_dir.strip():
+            logger.warning("Redaction not started: no output directory")
+            self._json_response({"error": "Choose an output directory."}, 400)
+            return
+        in_resolved = Path(input_dir).resolve()
+        out_resolved = Path(output_dir).expanduser().resolve()
+        if out_resolved == in_resolved:
+            logger.warning("Redaction not started: output directory is the input directory")
+            self._json_response(
+                {"error": "Choose an output directory that's different from the input directory."},
+                400,
+            )
+            return
+        if not os.path.exists(output_dir):
+            try:
+                os.makedirs(output_dir, exist_ok=True)
+                logger.info("Created output directory %s", output_dir)
+            except Exception as e:
+                logger.error(
+                    "Redaction not started: cannot create output directory %s: %s",
+                    output_dir,
+                    e,
+                )
+                self._json_response(
+                    {
+                        "error": "The output directory couldn't be created. Check the path and that you're allowed to save files there."
+                    },
+                    400,
+                )
+                return
+        cancel = jobs._start_job()
+
+        # Collect files, skipping the output directory if it lives inside the input directory
+        files = []
+        for root, dirs, filenames in os.walk(input_dir):
+            root_path = Path(root).resolve()
+            if root_path == out_resolved or out_resolved in root_path.parents:
+                dirs[:] = []
+                continue
+            files.extend(
+                root_path / fn
+                for fn in sorted(filenames)
+                if Path(fn).suffix.lower() in redaction.SUPPORTED_EXTS
+            )
+        with jobs._job_lock:
+            jobs.job_state["total"] = len(files)
+        logger.info("Found %d supported file(s) in %s", len(files), input_dir)
+        output_root = Path(output_dir).expanduser()
+
+        def output_for(fp):
+            # Mirror the input's subfolders so same-named files never collide
+            rel = fp.relative_to(in_resolved)
+            return output_root / rel.parent / (fp.stem + "_redacted" + fp.suffix)
+
+        threading.Thread(
+            target=scheduler._run_job,
+            args=(cancel.job_id, cancel, files, output_for, terms, pii_kinds),
+            name="redaction-job",
+            daemon=True,
+        ).start()
+        self._json_response({"status": "started", "files": len(files)})
+        return
+
+    def _post_cancel(self):
+        """POST /cancel: stop the running redaction job."""
+        logger.info("Cancel clicked")
+        jobs._cancel_job()
+        self._json_response({"status": "cancelled"})
 
     def _send_static(self, folder, name):
         """Serve a file from css/ or js/ (nothing else in the app folder is served)."""
