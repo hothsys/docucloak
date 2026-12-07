@@ -779,3 +779,10 @@ def test_index_has_no_inline_script_or_style():
         "styling lives in css/"
     )
     assert "<script>" not in html, "JavaScript lives in js/"
+
+
+@pytest.mark.parametrize("raw", [b"[1, 2]", b"not json", b'"text"', b""])
+def test_reveal_with_non_object_body_is_rejected(server, popen_calls, raw):
+    status, body = server.post_json("/reveal", raw=raw)
+    assert status == 404
+    assert "no longer exists" in body["error"]
