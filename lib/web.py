@@ -235,9 +235,7 @@ class Handler(SimpleHTTPRequestHandler):
         if out_resolved == in_resolved:
             logger.warning("Redaction not started: output directory is the input directory")
             self._json_response(
-                {
-                    "error": "Choose an output directory that's different from the input directory."
-                },
+                {"error": "Choose an output directory that's different from the input directory."},
                 400,
             )
             return
