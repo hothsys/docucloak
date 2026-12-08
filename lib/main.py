@@ -9,12 +9,13 @@ from .logging_setup import logger
 
 
 def main():
-    port = int(os.environ.get("PORT", 5903))
-    # Allow overriding port via app.conf
+    # PORT in the environment (server.sh start <port> sets it) beats app.conf, which beats 5903.
+    port = 5903
     cfg_port = config._APP_CONFIG.get("PORT")
-    if cfg_port:
-        with contextlib.suppress(ValueError):
-            port = int(cfg_port)
+    for value in (cfg_port, os.environ.get("PORT")):
+        if value:
+            with contextlib.suppress(ValueError):
+                port = int(value)
     # Loopback only: the app reads and writes local files, so other devices on
     # the network must not be able to reach it
     server = ThreadingHTTPServer(("127.0.0.1", port), web.Handler)
