@@ -121,14 +121,43 @@ def _fit_box_to_ink(gray, box, text):
     return (x - margin, y - margin, w + 2 * margin, h + 2 * margin)
 
 
-def _ocr_matches(img, terms: list[str], cancel_event, pii_kinds=()):
+def _ink_limit(gray):
+    """Gray level below which a pixel counts as ink (same rule as _fit_box_to_ink)."""
+    hist = gray.histogram()
+    half, seen, background = gray.width * gray.height / 2, 0, 255
+    for level, count in enumerate(hist):
+        seen += count
+        if seen >= half:
+            background = level
+            break
+    return min(160, background - 60)
+
+
+def _covers_neighbor_ink(gray, limit, box, others):
+    """True if the fitted box lies over ink that belongs to another OCR line.
+
+    others are the original OCR boxes (x, y, w, h) of words on other lines. Where
+    the fitted box overlaps one of them and the pixels there are dark, painting
+    the box would blank that neighbor's text.
+    """
+    bx, by, bw, bh = box
+    for ox, oy, ow, oh in others:
+        x0, y0 = max(bx, ox, 0), max(by, oy, 0)
+        x1, y1 = min(bx + bw, ox + ow, gray.width), min(by + bh, oy + oh, gray.height)
+        if x1 > x0 and y1 > y0 and gray.crop((x0, y0, x1, y1)).getextrema()[0] < limit:
+            return True
+    return False
+
+
+def _ocr_matches(img, terms: list[str], cancel_event, pii_kinds=(), page=1):
     """OCR a PIL image and find every term and PII occurrence.
 
     Words are joined per OCR line, so multi-word terms ("Alice Smith") match
     across word boxes. Returns (matches, pii_counts): each match is
     (label, [(x, y, w, h), ...]) where label is ('term', term_no) or
     ('pii', kind), and pii_counts maps kind to the number of detected values.
-    Returns None if cancelled.
+    Returns None if cancelled. Raises RedactionError (naming page) if a fitted box
+    would cover the ink of a neighboring line, so nothing is saved for the file.
     """
     import pytesseract
 
@@ -169,7 +198,27 @@ def _ocr_matches(img, terms: list[str], cancel_event, pii_kinds=()):
                 fitted[i] = _fit_box_to_ink(grayscale[0], box, data["text"][i])
         return fitted[i]
 
-    for word_indexes in lines.values():
+    def check_no_neighbor_ink(line_key, indexes):
+        """Fail closed if a match's fitted boxes would blank another line's ink."""
+        if not grayscale:
+            grayscale.append(img.convert("L"))
+        gray = grayscale[0]
+        if "limit" not in ink:
+            ink["limit"] = _ink_limit(gray)
+        others = [
+            (data["left"][j], data["top"][j], data["width"][j], data["height"][j])
+            for key, members in lines.items()
+            if key != line_key
+            for j in members
+            if data["width"][j] > 0 and data["height"][j] > 0
+        ]
+        for i in indexes:
+            if fitted[i] and _covers_neighbor_ink(gray, ink["limit"], fitted[i], others):
+                logger.warning("Page %d: selected text overlaps neighboring text", page)
+                raise RedactionError(MSG_OVERLAP.format(page=page))
+
+    ink = {}
+    for line_key, word_indexes in lines.items():
         if cancel_event.is_set():
             return None
         line, spans = "", []
@@ -186,18 +235,20 @@ def _ocr_matches(img, terms: list[str], cancel_event, pii_kinds=()):
             pos = lower.find(needle)
             while pos != -1:
                 stop = pos + len(needle)
-                boxes = [word_box(i) for s, e, i in spans if s < stop and e > pos]
-                boxes = [b for b in boxes if b]
+                hit = [i for s, e, i in spans if s < stop and e > pos]
+                boxes = [b for b in (word_box(i) for i in hit) if b]
                 if boxes:
+                    check_no_neighbor_ink(line_key, hit)
                     found.append((("term", term_no), boxes))
                     covered.add((pos, stop))
                 pos = lower.find(needle, stop)
         for match in pii.find_pii(line, pii_kinds):
             if (match.start, match.end) in covered:
                 continue  # the user already listed this exact value
-            boxes = [word_box(i) for s, e, i in spans if s < match.end and e > match.start]
-            boxes = [b for b in boxes if b]
+            hit = [i for s, e, i in spans if s < match.end and e > match.start]
+            boxes = [b for b in (word_box(i) for i in hit) if b]
             if boxes:
+                check_no_neighbor_ink(line_key, hit)
                 found.append((("pii", match.kind), boxes))
                 pii_counts[match.kind] = pii_counts.get(match.kind, 0) + 1
     return found, pii_counts
@@ -547,7 +598,7 @@ def _embedded_image_matches(doc, page, terms: list[str], cancel_event, label: st
             img = background
         elif img.mode != "RGB":
             img = img.convert("RGB")
-        ocr_result = _ocr_matches(img, terms, cancel_event, pii_kinds)
+        ocr_result = _ocr_matches(img, terms, cancel_event, pii_kinds, page=page.number + 1)
         if ocr_result is None:
             return None
         found, page_pii = ocr_result
@@ -669,6 +720,7 @@ def _analyze_pages(doc, page_numbers, terms: list[str], cancel_event, label: str
                 terms,
                 cancel_event,
                 pii_kinds,
+                page=pno + 1,
             )
             if ocr_result is None:
                 return None
