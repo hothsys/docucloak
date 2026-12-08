@@ -57,7 +57,8 @@ start() {
     return 1
   fi
   code_checksum > "$CODE_FILE"
-  nohup "$PYTHON" "$APP_DIR/app.py" >> "$LOG_FILE" 2>&1 &
+  # Hand the resolved port (argument, else app.conf, else the default) to the backend.
+  PORT="$port" nohup "$PYTHON" "$APP_DIR/app.py" >> "$LOG_FILE" 2>&1 &
   pid=$!
   echo "$pid" > "$PID_FILE"
   echo "$port" > "$PORT_FILE"

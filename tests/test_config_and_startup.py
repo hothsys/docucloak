@@ -140,11 +140,11 @@ def test_main_uses_app_conf_port_and_shuts_down_on_ctrl_c(fake_server, monkeypat
     assert "Shutting down" in caplog.text
 
 
-def test_main_app_conf_port_overrides_env(fake_server, monkeypatch):
+def test_main_env_port_overrides_app_conf(fake_server, monkeypatch):
     monkeypatch.setattr(config, "_APP_CONFIG", {"PORT": "6123"})
     monkeypatch.setenv("PORT", "7000")
     main.main()
-    assert fake_server.instances[0].addr[1] == 6123
+    assert fake_server.instances[0].addr[1] == 7000
 
 
 def test_main_falls_back_to_env_then_default(fake_server, monkeypatch):
