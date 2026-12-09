@@ -217,3 +217,55 @@ def test_real_ocr_redacts_rendered_word(tmp_path):
     data = pytesseract.image_to_data(Image.open(out), output_type=pytesseract.Output.DICT)
     words = " ".join(data["text"]).lower()
     assert "confidential" not in words and "public" in words
+
+
+def _ink_line(draw, x, y, w, h):
+    """Stand-in for a line of text: solid dark glyph blocks with gaps, h px tall."""
+    for gx in range(x, x + w, 8):
+        draw.rectangle([gx, y, gx + 5, y + h - 1], fill=BLACK)
+
+
+def _two_line_png(path, gap):
+    """Line 1 (the secret) and line 2 below it, `gap` px of white between them."""
+    img = Image.new("RGB", (300, 120), WHITE)
+    draw = ImageDraw.Draw(img)
+    _ink_line(draw, 10, 10, 60, 20)
+    _ink_line(draw, 10, 30 + gap, 120, 20)
+    img.save(path)
+    return 30 + gap
+
+
+def test_tight_neighbor_line_fails_closed_and_keeps_earlier_output(fake_ocr, tmp_path):
+    # Fixture for #29: the next line's ink starts 2 px under the secret's box, inside
+    # the ink-fitted box, so painting it would blank the neighbor.
+    src = tmp_path / "tight.png"
+    second_top = _two_line_png(src, gap=2)
+    fake_ocr["data"] = {
+        **ocr_data(("secret", 10, 10, 60, 20), ("neighbor", 10, second_top, 120, 20)),
+        "block_num": [1, 1],
+        "par_num": [1, 1],
+        "line_num": [1, 2],
+    }
+    out = tmp_path / "out.png"
+    out.write_bytes(b"earlier output")
+    result, err = run(src, ["secret"], out)
+    assert result is None
+    assert err.startswith("Page 1: a selected term sits too close")
+    assert out.read_bytes() == b"earlier output"
+
+
+def test_spaced_neighbor_line_is_redacted_and_left_intact(fake_ocr, tmp_path):
+    src = tmp_path / "spaced.png"
+    second_top = _two_line_png(src, gap=20)
+    fake_ocr["data"] = {
+        **ocr_data(("secret", 10, 10, 60, 20), ("neighbor", 10, second_top, 120, 20)),
+        "block_num": [1, 1],
+        "par_num": [1, 1],
+        "line_num": [1, 2],
+    }
+    out = tmp_path / "out.png"
+    result, err = run(src, ["secret"], out)
+    assert (result, err) == ({"matches": 1}, None)
+    img = Image.open(out)
+    assert img.getpixel((12, second_top + 5)) == BLACK  # neighbor ink still there
+    assert img.getpixel((12, second_top - 10)) == WHITE  # gap not painted
