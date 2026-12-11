@@ -10,12 +10,20 @@
 
 Requires macOS, Python 3.10+ and [Tesseract](https://github.com/tesseract-ocr/tesseract) (`brew install tesseract`), which is needed for images and scanned PDFs. DocuCloak installs PyMuPDF, Pillow and pytesseract on first run if they are missing.
 
+Install the shortcut, then open **DocuCloak** from /Applications:
+
+```bash
+./install.sh           # builds /Applications/DocuCloak.app
+```
+
+The shortcut runs `./server.sh start`, which starts the server if needed and opens http://localhost:5903. On first launch, right-click the app and choose **Open**, since it is unsigned. To remove the shortcut, run `./uninstall.sh`. If you move this folder, run `./install.sh` again from its new home.
+
 ```bash
 ./server.sh start      # start in the background and open http://localhost:5903
 ./server.sh stop       # stop it
 ```
 
-You can also double-click `docucloak.command` in Finder, or run `python3 app.py` in the foreground. Set the input and output directories in the page, enter terms or turn on automatic detection, and click **Start Redaction**. More on running, requirements and usage is in [Getting started](docs/getting-started.md) and [Usage](docs/usage.md).
+Other ways to start: double-click `docucloak.command` in Finder, or run `python3 app.py` in the foreground. Set the input and output directories in the page, enter terms or turn on automatic detection, and click **Start Redaction**. More on running, requirements and usage is in [Getting started](docs/getting-started.md) and [Usage](docs/usage.md).
 
 ## Screenshots
 
