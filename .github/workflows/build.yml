@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
     tags: ["*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -14,7 +15,8 @@ jobs:
   build:
     uses: hothsys/.github/.github/workflows/reusable-build-python-web.yml@v2
     with:
-      artifact-name: docucloak-web
+      # Artifacts exist for releases and main builds; a PR only proves it builds.
+      artifact-name: ${{ github.event_name != 'pull_request' && 'docucloak-web' || '' }}
       artifact-path: |
         app.py
         lib
