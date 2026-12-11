@@ -7,7 +7,7 @@ on:
   pull_request_review:
     types: [submitted, dismissed]
   workflow_run:
-    workflows: ["Tests", "Lint"]
+    workflows: ["Build", "Lint"]
     types: [completed]
   workflow_dispatch:
 
