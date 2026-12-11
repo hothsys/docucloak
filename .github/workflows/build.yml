@@ -4,9 +4,14 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["*"]
   pull_request:
   workflow_dispatch:
+
+# A new push on a ref cancels the stale run for that ref (.github#20, decided: no
+# tag releases, keep the build per branch).
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -15,7 +20,7 @@ jobs:
   build:
     uses: hothsys/.github/.github/workflows/reusable-build-python-web.yml@v2
     with:
-      # Artifacts exist for releases and main builds; a PR only proves it builds.
+      # Artifacts exist for main builds; a PR only proves it builds.
       artifact-name: ${{ github.event_name != 'pull_request' && 'docucloak-web' || '' }}
       artifact-path: |
         app.py
