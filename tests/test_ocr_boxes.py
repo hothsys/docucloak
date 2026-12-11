@@ -7,7 +7,7 @@ digit and the redaction left the first "1" visible.
 
 from PIL import Image, ImageDraw, ImageFont
 
-from lib import redaction
+from lib import ocr, redaction
 
 
 def drawn(text, size=40, origin=(20, 30), width=700, height=110):
@@ -45,7 +45,7 @@ def test_box_missing_the_first_digit_is_extended_to_it():
     top, bottom = ink_top_bottom(img)
     # Tesseract's mistake: the word box starts at the second "1"
     box = (rest[0][0], top + 3, rest[-1][1] + 1 - rest[0][0], bottom - top - 6)
-    x, y, w, h = redaction._fit_box_to_ink(img, box, "11530-1234")
+    x, y, w, h = ocr._fit_box_to_ink(img, box, "11530-1234")
     assert x <= first_one[0], "the first digit must be inside the corrected box"
     assert x + w > rest[-1][1], "the last digit stays inside"
     assert x > ny_end, '"NY" must not be covered'
@@ -59,7 +59,7 @@ def test_correct_box_only_gets_a_small_margin():
     runs = glyph_runs(img)
     top, bottom = ink_top_bottom(img)
     box = (runs[0][0], top, runs[-1][1] + 1 - runs[0][0], bottom + 1 - top)
-    x, y, w, h = redaction._fit_box_to_ink(img, box, "11530")
+    x, y, w, h = ocr._fit_box_to_ink(img, box, "11530")
     margin = max(1, round(0.08 * box[3]))
     assert (x, y, w, h) == (
         box[0] - margin,
@@ -75,7 +75,7 @@ def test_neighbouring_word_is_not_taken_when_nothing_is_missing():
     top, bottom = ink_top_bottom(img)
     smith = [r for r in runs if r[0] > runs[4][1] + 5]  # glyphs after "Alice"
     box = (smith[0][0], top, smith[-1][1] + 1 - smith[0][0], bottom + 1 - top)
-    x, _, _, _ = redaction._fit_box_to_ink(img, box, "Smith")
+    x, _, _, _ = ocr._fit_box_to_ink(img, box, "Smith")
     assert x > runs[4][1], '"Alice" stays visible'
 
 
@@ -84,7 +84,7 @@ def test_extension_is_capped_at_two_glyphs():
     runs = glyph_runs(img)
     top, bottom = ink_top_bottom(img)
     box = (runs[-1][0], top, runs[-1][1] + 1 - runs[-1][0], bottom + 1 - top)  # just "h"
-    x, _, _, _ = redaction._fit_box_to_ink(img, box, "abcdefgh")  # claims 8 characters
+    x, _, _, _ = ocr._fit_box_to_ink(img, box, "abcdefgh")  # claims 8 characters
     taken = [r for r in runs if r[0] >= x]
     assert len(taken) <= 3, "at most 2 glyphs added however many seem missing"
 
@@ -94,7 +94,7 @@ def test_far_away_glyphs_are_not_taken():
     runs = glyph_runs(img)
     top, bottom = ink_top_bottom(img)
     box = (runs[1][0], top, runs[-1][1] + 1 - runs[1][0], bottom + 1 - top)
-    x, _, _, _ = redaction._fit_box_to_ink(img, box, "11530")
+    x, _, _, _ = ocr._fit_box_to_ink(img, box, "11530")
     assert x > runs[0][1], "a glyph far beyond half the text height is another word"
 
 
@@ -104,17 +104,15 @@ def test_vertical_text_is_measured_along_its_direction():
     top, bottom = ink_top_bottom(horizontal)
     rest = runs[3:]
     box = (rest[0][0], top + 3, rest[-1][1] + 1 - rest[0][0], bottom - top - 6)
-    expected = redaction._fit_box_to_ink(horizontal, box, "11530-1234")
+    expected = ocr._fit_box_to_ink(horizontal, box, "11530-1234")
     vertical = horizontal.transpose(Image.Transpose.TRANSPOSE)  # as on a page rotated 90°
-    vx, vy, vw, vh = redaction._fit_box_to_ink(
-        vertical, (box[1], box[0], box[3], box[2]), "11530-1234"
-    )
+    vx, vy, vw, vh = ocr._fit_box_to_ink(vertical, (box[1], box[0], box[3], box[2]), "11530-1234")
     assert (vy, vx, vh, vw) == expected
 
 
 def test_box_on_blank_area_just_gets_margin():
     img = Image.new("L", (200, 100), 255)
-    assert redaction._fit_box_to_ink(img, (50, 40, 60, 20), "secret") == (48, 38, 64, 24)
+    assert ocr._fit_box_to_ink(img, (50, 40, 60, 20), "secret") == (48, 38, 64, 24)
 
 
 def test_redacted_image_leaves_no_trace_of_misplaced_first_digit(tmp_path, monkeypatch):

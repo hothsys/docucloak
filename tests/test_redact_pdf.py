@@ -8,7 +8,7 @@ import pymupdf as fitz
 import pytest
 from conftest import SAMPLE_LINES, make_pdf, pdf_text
 
-from lib import pii, redaction
+from lib import errors, ocr, pii, redaction
 from lib.redaction import _redact_pdf
 
 
@@ -446,7 +446,7 @@ def fake_page_ocr(monkeypatch):
 
     def fake(img, output_type=None, **kw):
         calls.append(img.size)
-        scale = redaction.OCR_DPI / 72
+        scale = ocr.OCR_DPI / 72
         x, y, w, h = (100 * scale, 200 * scale, 150 * scale, 30 * scale)
         return {
             "text": ["Alice", "Smith", "Balance"],
@@ -490,7 +490,7 @@ def test_scanned_page_without_pytesseract_is_an_error_not_a_skip(tmp_path, monke
     src = scanned_pdf(tmp_path / "scan.pdf", ["Alice Smith"])
     out = tmp_path / "out.pdf"
     result, err = run(src, ["Alice Smith"], out)
-    assert result is None and err == redaction.MSG_NEEDS_TESSERACT
+    assert result is None and err == errors.MSG_NEEDS_TESSERACT
     assert not out.exists()
 
 
