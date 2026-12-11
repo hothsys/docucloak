@@ -13,7 +13,7 @@ from conftest import make_pdf, pdf_text, wait_for_job
 from PIL import Image
 from test_redact_pdf import scanned_pdf
 
-from lib import config, jobs, redaction, scheduler
+from lib import config, errors, jobs, redaction, scheduler
 
 needs_tesseract = pytest.mark.skipif(
     not shutil.which("tesseract"), reason="tesseract binary not installed"
@@ -67,10 +67,10 @@ def test_survey_protected_and_unreadable_pdfs(tmp_path):
         str(tmp_path / "locked.pdf"), encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="o", user_pw="u"
     )
     sv = scheduler._survey_file(tmp_path / "locked.pdf", 1)
-    assert (sv["kind"], sv["error"]) == ("protected PDF", redaction.MSG_PROTECTED)
+    assert (sv["kind"], sv["error"]) == ("protected PDF", errors.MSG_PROTECTED)
     (tmp_path / "bad.pdf").write_bytes(b"not a pdf")
     sv = scheduler._survey_file(tmp_path / "bad.pdf", 1)
-    assert (sv["kind"], sv["error"]) == ("unreadable PDF", redaction.MSG_UNREADABLE_PDF)
+    assert (sv["kind"], sv["error"]) == ("unreadable PDF", errors.MSG_UNREADABLE_PDF)
 
 
 def test_survey_image_cost_scales_with_megapixels(tmp_path):
@@ -213,7 +213,7 @@ def test_failed_split_file_reports_one_error_and_others_continue(server, tmp_pat
 
     def flaky(*a):
         if a[2] == [2, 3]:
-            raise redaction.RedactionError("page 3 is damaged")
+            raise errors.RedactionError("page 3 is damaged")
         return real(*a)
 
     monkeypatch.setattr(scheduler, "_task_analyze", flaky)
@@ -304,7 +304,7 @@ def test_processes_report_protected_pdf(server, tmp_path, processes):
         user_pw="u",
     )
     _, state = server.redact_and_wait(payload(tmp_path))
-    assert results_by_name(state) == {"locked.pdf": (redaction.MSG_PROTECTED, None)}
+    assert results_by_name(state) == {"locked.pdf": (errors.MSG_PROTECTED, None)}
 
 
 @needs_tesseract

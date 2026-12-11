@@ -10,7 +10,7 @@ from conftest import make_pdf
 from PIL import Image
 from test_redact_pdf import scanned_pdf
 
-from lib import redaction, tesseract
+from lib import errors, ocr, tesseract
 
 # conftest replaces tesseract._find_tesseract with a stub that pretends Tesseract is installed
 _REAL_FIND = None
@@ -107,7 +107,7 @@ def test_ocr_uses_the_detected_program(monkeypatch, tmp_path):
         )[1],
     )
     monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
-    redaction._ocr_matches(Image.new("RGB", (10, 10)), ["x"], threading.Event())
+    ocr._ocr_matches(Image.new("RGB", (10, 10)), ["x"], threading.Event())
     assert used == ["/opt/somewhere/tesseract"]
 
 
@@ -135,8 +135,8 @@ def test_without_tesseract_ocr_files_are_reported_without_running_ocr(
     )
     by_name = {os.path.basename(r["input"]): r for r in state["results"]}
     assert by_name["text.pdf"]["error"] is None, "regular PDFs are still redacted"
-    assert by_name["scan.pdf"]["error"] == redaction.MSG_NEEDS_TESSERACT
-    assert by_name["photo.png"]["error"] == redaction.MSG_NEEDS_TESSERACT
+    assert by_name["scan.pdf"]["error"] == errors.MSG_NEEDS_TESSERACT
+    assert by_name["photo.png"]["error"] == errors.MSG_NEEDS_TESSERACT
     assert (
         by_name["scan.pdf"]["needs_tesseract"] is True
         and by_name["photo.png"]["needs_tesseract"] is True

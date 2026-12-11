@@ -16,7 +16,7 @@ from pathlib import Path
 import pymupdf as fitz
 from PIL import Image
 
-from . import config, jobs, redaction, tesseract
+from . import config, errors, jobs, redaction, tesseract
 from .logging_setup import logger
 
 # ─── Parallel scheduler ────────────────────────────────────────────────────────
@@ -228,7 +228,7 @@ def _survey_file(path: Path, n_terms: int) -> dict:
                     return {
                         **info,
                         "kind": "protected PDF",
-                        "error": redaction.MSG_PROTECTED,
+                        "error": errors.MSG_PROTECTED,
                         "cost": 0,
                     }
                 pages = len(doc)
@@ -239,7 +239,7 @@ def _survey_file(path: Path, n_terms: int) -> dict:
             return {
                 **info,
                 "kind": "unreadable PDF",
-                "error": redaction.MSG_UNREADABLE_PDF,
+                "error": errors.MSG_UNREADABLE_PDF,
                 "cost": 0,
             }
         kind = (
@@ -496,7 +496,7 @@ class _JobRun:
             # rather than sending them to workers only to fail
             for sv in surveys:
                 if "error" not in sv and sv["kind"] in ("image", "scanned PDF", "mixed PDF"):
-                    sv["error"] = redaction.MSG_NEEDS_TESSERACT
+                    sv["error"] = errors.MSG_NEEDS_TESSERACT
         return surveys
 
     # -- 2. Split into tasks --
@@ -666,12 +666,12 @@ class _JobRun:
             except BrokenProcessPool:
                 crashed.append(task)
                 continue
-            except redaction.RedactionError as e:
+            except errors.RedactionError as e:
                 self.fail(fp, str(e))
                 continue
             except Exception as e:
                 logger.error("Redaction error for %s: %s", fp, e, exc_info=e)
-                self.fail(fp, redaction.MSG_UNEXPECTED)
+                self.fail(fp, errors.MSG_UNEXPECTED)
                 continue
             self.apply_result(task, out)
         return crashed
@@ -691,7 +691,7 @@ class _JobRun:
             task["tries"] += 1
             if task["tries"] >= 2:
                 logger.error("Giving up on %s: a worker process crashed on it twice", task["path"])
-                self.fail(task["path"], redaction.MSG_CRASHED)
+                self.fail(task["path"], errors.MSG_CRASHED)
             else:
                 task.pop("express", None)
                 self.progress.retry(task["id"])
