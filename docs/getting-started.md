@@ -14,6 +14,16 @@ pip install -r requirements.txt
 
 ## Running
 
+Install the shortcut, then open **DocuCloak** from /Applications:
+
+```bash
+./install.sh           # builds /Applications/DocuCloak.app
+```
+
+The shortcut runs `./server.sh start` in this folder and nothing else: it starts the server if needed (or restarts it if the files changed) and opens the browser on the port from `app.conf`. Nothing starts at login. On first launch, right-click the app and choose **Open**, since it is unsigned. To remove the shortcut, run `./uninstall.sh`; it only removes a bundle `install.sh` built. If you move this folder, the shortcut says so; run `./install.sh` again from the new home.
+
+From the terminal:
+
 ```bash
 ./server.sh start      # start in the background and open http://localhost:5903
 ./server.sh stop
@@ -22,7 +32,7 @@ pip install -r requirements.txt
 ./server.sh logs       # follow server.log
 ```
 
-Or double-click `docucloak.command` in Finder (press Return in its Terminal window to stop), or run `python3 app.py` in the foreground (Ctrl+C to stop).
+Other ways to start: double-click `docucloak.command` in Finder (press Return in its Terminal window to stop), or run `python3 app.py` in the foreground (Ctrl+C to stop).
 
 If macOS says it "could not verify `docucloak.command` is free of malware", the folder arrived by AirDrop or a downloaded ZIP, which macOS marks as quarantined (a `git clone` doesn't). The launcher is a short, readable shell script; to allow it, run this in the DocuCloak folder:
 
