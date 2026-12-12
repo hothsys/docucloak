@@ -748,6 +748,29 @@ def test_post_with_invalid_content_length_returns_400(server, length):
     assert response.startswith(b"HTTP/1.0 400")
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        b"Content-Length: 2\r\nContent-Length: 2\r\n",
+        b"Content-Length: 2\r\nContent-Length: 5\r\n",
+        b"Content-Length: 0\r\nContent-Length: 2\r\n",
+    ],
+)
+def test_post_with_duplicate_content_length_returns_400(server, headers):
+    # A repeated header is rejected before the body is read, even when the
+    # values agree, and the connection closes so the unread bytes are not
+    # parsed as the next request.
+    response = raw_request(
+        server,
+        b"POST /cancel HTTP/1.1\r\nHost: localhost\r\n"
+        + headers
+        + b"\r\n{}GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    assert response.startswith(b"HTTP/1.0 400")
+    assert b"Connection: close" in response
+    assert response.count(b"HTTP/1.0") == 1
+
+
 def test_content_length_parsing():
     assert web._content_length(None) == 0
     assert web._content_length("0") == 0

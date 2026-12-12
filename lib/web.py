@@ -163,10 +163,13 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             parsed = urlparse(self.path)
             path = parsed.path
-            raw_length = self.headers.get("Content-Length")
-            length = _content_length(raw_length)
+            # get_all, not get: a repeated Content-Length is ambiguous even
+            # when the values agree, so reject it before reading any body.
+            lengths = self.headers.get_all("Content-Length", [])
+            raw_length = lengths[0] if len(lengths) == 1 else None
+            length = _content_length(raw_length) if len(lengths) <= 1 else None
             if length is None:
-                logger.warning("Rejecting POST %s: invalid Content-Length %r", path, raw_length)
+                logger.warning("Rejecting POST %s: invalid Content-Length %r", path, lengths)
                 self._json_response({"error": "Invalid Content-Length."}, 400, close=True)
                 return
             if length > MAX_BODY_BYTES:
