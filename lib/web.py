@@ -22,10 +22,31 @@ from .logging_setup import logger
 MAX_BODY_BYTES = 1024 * 1024
 
 
+def _content_length(raw):
+    """Body length from a Content-Length header value.
+
+    A missing header reads as an empty body, so bodyless POSTs like /cancel
+    keep working. A present header must be a single ASCII decimal: int()
+    alone would also accept signs, surrounding space, underscores and
+    non-ASCII digits. Returns None for an invalid header, and a value over
+    the cap for an absurdly long digit string, without converting it.
+    """
+    if raw is None:
+        return 0
+    if not re.fullmatch(r"[0-9]+", raw):
+        return None
+    digits = raw.lstrip("0") or "0"
+    return int(digits) if len(digits) <= 7 else MAX_BODY_BYTES + 1
+
+
 class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Suppress noisy access logs; keep errors visible
         pass
+
+    def send_response(self, code, message=None):
+        self._response_started = True
+        super().send_response(code, message)
 
     def _json_response(self, data, status=200, close=False):
         self.send_response(status)
@@ -40,10 +61,16 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _send_500(self):
         logger.exception("Unhandled error on %s %s", self.command, self.path)
+        if getattr(self, "_response_started", False):
+            # A response is already on the wire; another one would corrupt
+            # it, so just close the connection.
+            self.close_connection = True
+            return
         with contextlib.suppress(OSError):
             self._json_response({"error": "Internal server error."}, 500, close=True)
 
     def do_GET(self):
+        self._response_started = False
         try:
             parsed = urlparse(self.path)
             path = parsed.path
@@ -132,29 +159,20 @@ class Handler(SimpleHTTPRequestHandler):
             self._send_500()
 
     def do_POST(self):
+        self._response_started = False
         try:
             parsed = urlparse(self.path)
             path = parsed.path
-            # A missing header reads as an empty body, so bodyless POSTs like
-            # /cancel keep working; a present header must be a sane length.
             raw_length = self.headers.get("Content-Length")
-            if raw_length is None:
-                length = 0
-            else:
-                try:
-                    length = int(raw_length)
-                except ValueError:
-                    length = -1
-                if length < 0:
-                    logger.warning("Rejecting POST %s: invalid Content-Length %r", path, raw_length)
-                    self._json_response({"error": "Invalid Content-Length."}, 400, close=True)
-                    return
-                if length > MAX_BODY_BYTES:
-                    logger.warning(
-                        "Rejecting POST %s: body over the %d byte cap", path, MAX_BODY_BYTES
-                    )
-                    self._json_response({"error": "Request body too large."}, 413, close=True)
-                    return
+            length = _content_length(raw_length)
+            if length is None:
+                logger.warning("Rejecting POST %s: invalid Content-Length %r", path, raw_length)
+                self._json_response({"error": "Invalid Content-Length."}, 400, close=True)
+                return
+            if length > MAX_BODY_BYTES:
+                logger.warning("Rejecting POST %s: body over the %d byte cap", path, MAX_BODY_BYTES)
+                self._json_response({"error": "Request body too large."}, 413, close=True)
+                return
             body = self.rfile.read(length).decode("utf-8", "ignore")
             try:
                 payload = json.loads(body) if body else {}
