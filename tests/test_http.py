@@ -716,6 +716,9 @@ def raw_request(server, request):
     from urllib.parse import urlparse
 
     port = urlparse(server.base).port
+    # The Host guard requires the listening port; test requests name the
+    # host only and get the real port filled in here.
+    request = request.replace(b"Host: localhost\r\n", f"Host: localhost:{port}\r\n".encode())
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
         sock.sendall(request)
         chunks = []
