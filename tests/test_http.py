@@ -666,7 +666,9 @@ def test_post_without_content_length_reads_as_empty(server):
     assert b'"cancelled"' in response
 
 
-@pytest.mark.parametrize("length", [b"abc", b"-5", b"1.5", b""])
+@pytest.mark.parametrize(
+    "length", [b"abc", b"-5", b"1.5", b"", b"+5", b"5 ", b"1_0", "\u0665".encode(), b"0x10"]
+)
 def test_post_with_invalid_content_length_returns_400(server, length):
     response = raw_request(
         server,
@@ -675,6 +677,18 @@ def test_post_with_invalid_content_length_returns_400(server, length):
         + b"\r\nConnection: close\r\n\r\n",
     )
     assert response.startswith(b"HTTP/1.0 400")
+
+
+def test_content_length_parsing():
+    assert web._content_length(None) == 0
+    assert web._content_length("0") == 0
+    assert web._content_length("0005") == 5
+    assert web._content_length(str(web.MAX_BODY_BYTES)) == web.MAX_BODY_BYTES
+    # Values int() would accept are not valid HTTP lengths
+    for raw in ("+5", " 5", "5 ", "1_0", "\u0665", "-5", "1.5", ""):
+        assert web._content_length(raw) is None, raw
+    # An absurd digit string is over the cap, not a conversion error
+    assert web._content_length("9" * 5000) > web.MAX_BODY_BYTES
 
 
 def test_post_over_body_cap_returns_413_and_closes(server):
@@ -716,6 +730,21 @@ def test_get_handler_error_returns_500(server, monkeypatch):
     status, _, body = server.get("/tools")
     assert status == 500
     assert "error" in json.loads(body)
+
+
+def test_error_after_response_started_sends_no_second_response(server, monkeypatch):
+    def partial(self):
+        self._json_response({"status": "cancelled"})
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(web.Handler, "_post_cancel", partial)
+    response = raw_request(
+        server,
+        b"POST /cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    assert response.startswith(b"HTTP/1.0 200")
+    assert response.count(b"HTTP/1.0") == 1
+    assert b"Internal server error" not in response
 
 
 # ─── Show in Finder ────────────────────────────────────────────────────────────
