@@ -371,8 +371,30 @@ class Handler(SimpleHTTPRequestHandler):
             return
         self._json_response({"status": "logged"})
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if _allows_local_request(self.command, self.headers, self.server.server_address[1]):
+            return True
+        self.close_connection = True
+        self.send_error(403, "Forbidden")
+        return False
+
 
 BROWSE_MAX_ENTRIES = 5000  # per folder, so a huge folder can't stall the page
+
+
+def _allows_local_request(method, headers, port):
+    allowed_hosts = {f"{host}:{port}" for host in ("localhost", "127.0.0.1", "[::1]")}
+    hosts = headers.get_all("Host", [])
+    if len(hosts) != 1 or hosts[0].lower() not in allowed_hosts:
+        return False
+    if method not in {"GET", "HEAD", "OPTIONS"}:
+        # Like Sweepr, permit local non-browser clients without an Origin.
+        origins = headers.get_all("Origin", [])
+        if origins and (len(origins) != 1 or origins[0].lower() != f"http://{hosts[0].lower()}"):
+            return False
+    return True
 
 
 def _list_dir(path, start="", want_file=False, field=""):
