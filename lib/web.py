@@ -297,7 +297,24 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _send_static(self, folder, name):
         """Serve a file from css/ or js/ (nothing else in the app folder is served)."""
-        file_path = os.path.join(config.APP_DIR, folder, name)
+        try:
+            app_dir = os.path.realpath(config.APP_DIR)
+            asset_dir = os.path.realpath(os.path.join(app_dir, folder))
+            file_path = os.path.realpath(os.path.join(asset_dir, name))
+        except (OSError, ValueError):
+            self.send_response(404)
+            self.end_headers()
+            return
+        # Containment: the asset root must itself resolve inside the app
+        # directory, and the file inside that root. Parent segments,
+        # absolute names, and symlinks pointing out all resolve outside
+        # and are refused (fail closed), so only css/ or js/ files serve.
+        if not asset_dir.startswith(app_dir + os.sep) or not file_path.startswith(
+            asset_dir + os.sep
+        ):
+            self.send_response(404)
+            self.end_headers()
+            return
         try:
             with open(file_path, "rb") as f:
                 content = f.read()
