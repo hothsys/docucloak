@@ -297,7 +297,15 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _send_static(self, folder, name):
         """Serve a file from css/ or js/ (nothing else in the app folder is served)."""
-        file_path = os.path.join(config.APP_DIR, folder, name)
+        asset_dir = Path(config.APP_DIR, folder).resolve()
+        file_path = (asset_dir / name).resolve()
+        # Containment: parent segments, absolute names, and symlinks inside
+        # the asset folder that point out all resolve outside asset_dir and
+        # are refused (fail closed), so only files in css/ or js/ are served.
+        if not file_path.is_relative_to(asset_dir):
+            self.send_response(404)
+            self.end_headers()
+            return
         try:
             with open(file_path, "rb") as f:
                 content = f.read()
