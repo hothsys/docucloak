@@ -1,5 +1,6 @@
 """HTTP routes for the page, the file browser and the redaction API."""
 
+import contextlib
 import json
 import os
 import re
@@ -17,130 +18,193 @@ from .logging_setup import logger
 # ─── HTTP Handler ───────────────────────────────────────────────────────────────
 
 
+# Largest POST body accepted; anything bigger gets a 413 without being read.
+MAX_BODY_BYTES = 1024 * 1024
+
+
+def _content_length(raw):
+    """Body length from a Content-Length header value.
+
+    A missing header reads as an empty body, so bodyless POSTs like /cancel
+    keep working. A present header must be a single ASCII decimal: int()
+    alone would also accept signs, surrounding space, underscores and
+    non-ASCII digits. Returns None for an invalid header, and a value over
+    the cap for an absurdly long digit string, without converting it.
+    """
+    if raw is None:
+        return 0
+    if not re.fullmatch(r"[0-9]+", raw):
+        return None
+    digits = raw.lstrip("0") or "0"
+    return int(digits) if len(digits) <= 7 else MAX_BODY_BYTES + 1
+
+
 class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Suppress noisy access logs; keep errors visible
         pass
 
-    def _json_response(self, data, status=200):
+    def send_response(self, code, message=None):
+        self._response_started = True
+        super().send_response(code, message)
+
+    def _json_response(self, data, status=200, close=False):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if close:
+            # The request body was not read, so unread bytes must not be
+            # parsed as the next request on this connection.
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(json.dumps(data).encode())
 
+    def _send_500(self):
+        logger.exception("Unhandled error on %s %s", self.command, self.path)
+        if getattr(self, "_response_started", False):
+            # A response is already on the wire; another one would corrupt
+            # it, so just close the connection.
+            self.close_connection = True
+            return
+        with contextlib.suppress(OSError):
+            self._json_response({"error": "Internal server error."}, 500, close=True)
+
     def do_GET(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-        if path == "/tools":
-            self._json_response(tesseract._tesseract_status())
-            return
-        if path == "/version":
-            current = config._code_fingerprint()
-            outdated = current is not None and current != config._STARTED_FINGERPRINT
-            if outdated:
-                logger.warning(
-                    "app files changed since this server started; restart it to use the new version"
-                )
-            self._json_response({"outdated": outdated})
-            return
-        if path == "/list_dir":
-            query = parse_qs(parsed.query)
+        self._response_started = False
+        try:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/tools":
+                self._json_response(tesseract._tesseract_status())
+                return
+            if path == "/version":
+                current = config._code_fingerprint()
+                outdated = current is not None and current != config._STARTED_FINGERPRINT
+                if outdated:
+                    logger.warning(
+                        "app files changed since this server started; restart it to use the new version"
+                    )
+                self._json_response({"outdated": outdated})
+                return
+            if path == "/list_dir":
+                query = parse_qs(parsed.query)
 
-            def arg(key):
-                return (query.get(key) or [""])[0]
+                def arg(key):
+                    return (query.get(key) or [""])[0]
 
-            self._json_response(
-                *_list_dir(arg("path"), arg("start"), arg("mode") == "file", arg("field"))
-            )
-            return
-        if path == "/status":
-            with jobs._job_lock:
                 self._json_response(
-                    {
-                        "running": jobs.job_state["running"],
-                        "phase": jobs.job_state["phase"],
-                        "done": jobs.job_state["done"],
-                        "total": jobs.job_state["total"],
-                        "pages_done": jobs.job_state["pages_done"],
-                        "pages_total": jobs.job_state["pages_total"],
-                        "survey": jobs.job_state["survey"],
-                        "cancelled": jobs.job_state["cancelled"],
-                        **_timing(jobs.job_state),
-                        "results": jobs.job_state["results"],
-                        "errors": jobs.job_state["errors"],
-                    }
+                    *_list_dir(arg("path"), arg("start"), arg("mode") == "file", arg("field"))
                 )
-            return
-        if path == "/" or path == "/index.html":
-            logger.info("UI page requested by %s", self.client_address[0])
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Cache-Control", "no-cache")
+                return
+            if path == "/status":
+                with jobs._job_lock:
+                    self._json_response(
+                        {
+                            "running": jobs.job_state["running"],
+                            "phase": jobs.job_state["phase"],
+                            "done": jobs.job_state["done"],
+                            "total": jobs.job_state["total"],
+                            "pages_done": jobs.job_state["pages_done"],
+                            "pages_total": jobs.job_state["pages_total"],
+                            "survey": jobs.job_state["survey"],
+                            "cancelled": jobs.job_state["cancelled"],
+                            **_timing(jobs.job_state),
+                            "results": jobs.job_state["results"],
+                            "errors": jobs.job_state["errors"],
+                        }
+                    )
+                return
+            if path == "/" or path == "/index.html":
+                logger.info("UI page requested by %s", self.client_address[0])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                # The logo URL carries logo.svg's modification time, so any browser
+                # (Safari included) fetches a replaced logo instead of a cached one.
+                try:
+                    logo_version = str(
+                        int(os.path.getmtime(os.path.join(config.APP_DIR, "logo.svg")))
+                    )
+                except OSError:
+                    logo_version = "0"
+                with open(os.path.join(config.APP_DIR, "index.html")) as f:
+                    content = (
+                        f.read()
+                        .replace("{{HOME_DIR}}", os.path.expanduser("~"))
+                        .replace("{{LOGO_VERSION}}", logo_version)
+                        .replace("{{ASSET_VERSION}}", _asset_version())
+                    )
+                self.wfile.write(content.encode())
+                return
+            asset = _STATIC_PATH.match(path)
+            if asset:
+                self._send_static(asset.group(1), asset.group(2))
+                return
+            if path == "/logo.svg":
+                with open(os.path.join(config.APP_DIR, "logo.svg"), "rb") as f:
+                    content = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                # Revalidate every load so an updated logo.svg shows up immediately
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(content)
+                return
+            self.send_response(404)
             self.end_headers()
-            # The logo URL carries logo.svg's modification time, so any browser
-            # (Safari included) fetches a replaced logo instead of a cached one.
-            try:
-                logo_version = str(int(os.path.getmtime(os.path.join(config.APP_DIR, "logo.svg"))))
-            except OSError:
-                logo_version = "0"
-            with open(os.path.join(config.APP_DIR, "index.html")) as f:
-                content = (
-                    f.read()
-                    .replace("{{HOME_DIR}}", os.path.expanduser("~"))
-                    .replace("{{LOGO_VERSION}}", logo_version)
-                    .replace("{{ASSET_VERSION}}", _asset_version())
-                )
-            self.wfile.write(content.encode())
-            return
-        asset = _STATIC_PATH.match(path)
-        if asset:
-            self._send_static(asset.group(1), asset.group(2))
-            return
-        if path == "/logo.svg":
-            with open(os.path.join(config.APP_DIR, "logo.svg"), "rb") as f:
-                content = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/svg+xml")
-            # Revalidate every load so an updated logo.svg shows up immediately
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(content)
-            return
-        self.send_response(404)
-        self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            self._send_500()
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length).decode("utf-8", "ignore")
+        self._response_started = False
         try:
-            payload = json.loads(body) if body else {}
-        except json.JSONDecodeError:
-            logger.warning("Ignoring malformed JSON body on %s", path)
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+            parsed = urlparse(self.path)
+            path = parsed.path
+            raw_length = self.headers.get("Content-Length")
+            length = _content_length(raw_length)
+            if length is None:
+                logger.warning("Rejecting POST %s: invalid Content-Length %r", path, raw_length)
+                self._json_response({"error": "Invalid Content-Length."}, 400, close=True)
+                return
+            if length > MAX_BODY_BYTES:
+                logger.warning("Rejecting POST %s: body over the %d byte cap", path, MAX_BODY_BYTES)
+                self._json_response({"error": "Request body too large."}, 413, close=True)
+                return
+            body = self.rfile.read(length).decode("utf-8", "ignore")
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                logger.warning("Ignoring malformed JSON body on %s", path)
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
 
-        if path == "/log":
-            self._log_ui_event(payload)
-            return
+            if path == "/log":
+                self._log_ui_event(payload)
+                return
 
-        if path == "/redact":
-            self._post_redact(payload)
-            return
+            if path == "/redact":
+                self._post_redact(payload)
+                return
 
-        if path == "/cancel":
-            self._post_cancel()
-            return
+            if path == "/cancel":
+                self._post_cancel()
+                return
 
-        if path == "/reveal":
-            self._reveal(payload.get("path"))
-            return
+            if path == "/reveal":
+                self._reveal(payload.get("path"))
+                return
 
-        logger.warning("Unknown POST %s", path)
-        self.send_response(404)
-        self.end_headers()
+            logger.warning("Unknown POST %s", path)
+            self.send_response(404)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            self._send_500()
 
     def _post_redact(self, payload):
         """POST /redact: validate the inputs and start the redaction job."""
