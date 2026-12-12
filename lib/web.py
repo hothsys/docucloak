@@ -1,5 +1,6 @@
 """HTTP routes for the page, the file browser and the redaction API."""
 
+import contextlib
 import json
 import os
 import re
@@ -17,18 +18,42 @@ from .logging_setup import logger
 # ─── HTTP Handler ───────────────────────────────────────────────────────────────
 
 
+# Largest POST body accepted; anything bigger gets a 413 without being read.
+MAX_BODY_BYTES = 1024 * 1024
+
+
 class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Suppress noisy access logs; keep errors visible
         pass
 
-    def _json_response(self, data, status=200):
+    def _json_response(self, data, status=200, close=False):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if close:
+            # The request body was not read, so unread bytes must not be
+            # parsed as the next request on this connection.
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(json.dumps(data).encode())
 
+    def _guarded(self, handle):
+        """Run a dispatcher, answering 500 instead of dropping the
+        connection when a handler raises."""
+        try:
+            handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            logger.exception("Unhandled error on %s %s", self.command, self.path)
+            with contextlib.suppress(OSError):
+                self._json_response({"error": "Internal server error."}, 500, close=True)
+
     def do_GET(self):
+        self._guarded(self._handle_get)
+
+    def _handle_get(self):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/tools":
@@ -110,9 +135,29 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        self._guarded(self._handle_post)
+
+    def _handle_post(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        length = int(self.headers.get("Content-Length", 0))
+        # A missing header reads as an empty body, so bodyless POSTs like
+        # /cancel keep working; a present header must be a sane length.
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            length = 0
+        else:
+            try:
+                length = int(raw_length)
+            except ValueError:
+                length = -1
+            if length < 0:
+                logger.warning("Rejecting POST %s: invalid Content-Length %r", path, raw_length)
+                self._json_response({"error": "Invalid Content-Length."}, 400, close=True)
+                return
+            if length > MAX_BODY_BYTES:
+                logger.warning("Rejecting POST %s: body over the %d byte cap", path, MAX_BODY_BYTES)
+                self._json_response({"error": "Request body too large."}, 413, close=True)
+                return
         body = self.rfile.read(length).decode("utf-8", "ignore")
         try:
             payload = json.loads(body) if body else {}
