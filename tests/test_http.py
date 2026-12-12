@@ -637,6 +637,87 @@ def test_unknown_post_returns_404(server):
     assert status == 404
 
 
+# ─── Content-Length validation and body cap ────────────────────────────────────
+
+
+def raw_request(server, request):
+    """Send raw bytes and read the whole response (the server closes each
+    connection, so EOF marks the end)."""
+    import socket
+    from urllib.parse import urlparse
+
+    port = urlparse(server.base).port
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(request)
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def test_post_without_content_length_reads_as_empty(server):
+    response = raw_request(
+        server, b"POST /cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    assert response.startswith(b"HTTP/1.0 200")
+    assert b'"cancelled"' in response
+
+
+@pytest.mark.parametrize("length", [b"abc", b"-5", b"1.5", b""])
+def test_post_with_invalid_content_length_returns_400(server, length):
+    response = raw_request(
+        server,
+        b"POST /cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+        + length
+        + b"\r\nConnection: close\r\n\r\n",
+    )
+    assert response.startswith(b"HTTP/1.0 400")
+
+
+def test_post_over_body_cap_returns_413_and_closes(server):
+    # The body is never read, so the connection must close: bytes already in
+    # flight must not be parsed as the next request.
+    response = raw_request(
+        server,
+        b"POST /cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+        + str(web.MAX_BODY_BYTES + 1).encode()
+        + b"\r\n\r\n"
+        + b"x" * 64
+        + b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    assert response.startswith(b"HTTP/1.0 413")
+    assert b"Connection: close" in response
+    assert response.count(b"HTTP/1.0") == 1
+
+
+def test_post_at_body_cap_is_accepted(server):
+    status, _ = server.post_json("/cancel", raw=b" " * web.MAX_BODY_BYTES)
+    assert status == 200
+
+
+def test_post_handler_error_returns_500(server, monkeypatch):
+    def boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(web.Handler, "_post_cancel", lambda self: boom())
+    status, body = server.post_json("/cancel", {})
+    assert status == 500
+    assert "error" in body
+
+
+def test_get_handler_error_returns_500(server, monkeypatch):
+    def boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(web.tesseract, "_tesseract_status", boom)
+    status, _, body = server.get("/tools")
+    assert status == 500
+    assert "error" in json.loads(body)
+
+
 # ─── Show in Finder ────────────────────────────────────────────────────────────
 
 
