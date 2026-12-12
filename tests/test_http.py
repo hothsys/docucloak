@@ -124,6 +124,26 @@ def test_send_static_rejects_absolute_path(isolated_app, tmp_path):
     assert handler.wfile.getvalue() == b""
 
 
+def test_static_asset_folder_symlink_pointing_outside_is_not_served(server, isolated_app, tmp_path):
+    import shutil
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "styles.css").write_text("outside the app folder")
+    shutil.rmtree(isolated_app / "css")
+    (isolated_app / "css").symlink_to(outside, target_is_directory=True)
+    status, _, body = server.get("/css/styles.css")
+    assert status == 404
+    assert b"outside the app folder" not in body
+
+
+def test_send_static_resolution_failure_returns_404(isolated_app):
+    handler, sent = _static_handler()
+    handler._send_static("css", "bad\x00name.css")
+    assert sent["status"] == 404
+    assert handler.wfile.getvalue() == b""
+
+
 def _static_handler():
     import io
     from unittest.mock import Mock
