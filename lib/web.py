@@ -358,14 +358,16 @@ class Handler(SimpleHTTPRequestHandler):
             return
         try:
             resolved = os.path.realpath(target)
-            allowed = any(
-                resolved == root or resolved.startswith(root + os.sep) for root in _reveal_roots
-            )
         except (OSError, ValueError):
-            resolved, allowed = target, False
-        # One uniform 404 whether the path is unregistered or gone: the
-        # endpoint must not confirm whether arbitrary paths exist.
-        if not allowed or not os.path.exists(resolved):
+            resolved = target
+        # Only paths the app selected or produced: an exact registered root or
+        # inside one, the same containment discipline as _send_static. The 404
+        # is uniform for unregistered and missing paths alike, so the endpoint
+        # cannot confirm whether arbitrary paths exist.
+        prefixes = tuple(root + os.sep for root in _reveal_roots)
+        if (
+            resolved not in _reveal_roots and not resolved.startswith(prefixes)
+        ) or not os.path.exists(resolved):
             logger.warning("Show in Finder rejected: %r", target)
             self._json_response(not_found, 404)
             return
