@@ -15,6 +15,19 @@ from . import config, jobs, pii, redaction, scheduler, tesseract
 from . import terms as term_utils
 from .logging_setup import logger
 
+# Paths the app selected or produced, registered when /redact accepts them.
+# Show in Finder (/reveal) serves only these roots and paths inside them.
+_reveal_roots = set()
+
+
+def _register_reveal_path(path):
+    """Allow /reveal on a path the app accepted, and anything inside a directory."""
+    if not path:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        _reveal_roots.add(os.path.realpath(path))
+
+
 # ─── HTTP Handler ───────────────────────────────────────────────────────────────
 
 
@@ -323,6 +336,11 @@ class Handler(SimpleHTTPRequestHandler):
                     400,
                 )
                 return
+        # The app has accepted these paths; Show in Finder may reveal them.
+        _register_reveal_path(in_resolved)
+        _register_reveal_path(out_resolved)
+        if terms_file_path:
+            _register_reveal_path(terms_file_path)
         cancel = jobs._start_job()
 
         # Collect files, skipping the output directory if it lives inside the input directory
@@ -399,10 +417,27 @@ class Handler(SimpleHTTPRequestHandler):
     def _reveal(self, target):
         """Show a file (selected) or folder in Finder, or the platform's file manager."""
         target = str(target or "")
-        if not os.path.isabs(target) or not os.path.exists(target):
-            logger.warning("Show in Finder: not found: %r", target)
-            self._json_response({"error": "That file or folder no longer exists."}, 404)
+        not_found = {"error": "That file or folder no longer exists."}
+        if not os.path.isabs(target):
+            logger.warning("Show in Finder rejected, not absolute: %r", target)
+            self._json_response(not_found, 404)
             return
+        try:
+            resolved = os.path.realpath(target)
+        except (OSError, ValueError):
+            resolved = target
+        # Only paths the app selected or produced: an exact registered root or
+        # inside one, the same containment discipline as _send_static. The 404
+        # is uniform for unregistered and missing paths alike, so the endpoint
+        # cannot confirm whether arbitrary paths exist.
+        prefixes = tuple(root + os.sep for root in _reveal_roots)
+        if (
+            resolved not in _reveal_roots and not resolved.startswith(prefixes)
+        ) or not os.path.exists(resolved):
+            logger.warning("Show in Finder rejected: %r", target)
+            self._json_response(not_found, 404)
+            return
+        target = resolved
         if sys.platform == "darwin":
             cmd = ["open", target] if os.path.isdir(target) else ["open", "-R", target]
         elif sys.platform == "win32":

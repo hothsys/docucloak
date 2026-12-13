@@ -854,11 +854,13 @@ def popen_calls(monkeypatch):
 
 
 def test_reveal_file_selects_it_in_finder(server, sample_pdf, popen_calls):
+    web._register_reveal_path(str(sample_pdf.parent))
     assert server.post_json("/reveal", {"path": str(sample_pdf)}) == (200, {"status": "shown"})
     assert popen_calls == [["open", "-R", str(sample_pdf)]]
 
 
 def test_reveal_folder_opens_it(server, tmp_path, popen_calls):
+    web._register_reveal_path(str(tmp_path))
     assert server.post_json("/reveal", {"path": str(tmp_path)}) == (200, {"status": "shown"})
     assert popen_calls == [["open", str(tmp_path)]]
 
@@ -871,6 +873,7 @@ def test_reveal_rejects_missing_or_relative_paths(server, popen_calls, path):
 
 
 def test_reveal_on_other_platforms(server, sample_pdf, monkeypatch):
+    web._register_reveal_path(str(sample_pdf.parent))
     calls = []
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: calls.append(cmd))
     monkeypatch.setattr(web.sys, "platform", "win32")
@@ -984,3 +987,80 @@ def test_index_has_no_inline_script_or_style():
         "styling lives in css/"
     )
     assert "<script>" not in html, "JavaScript lives in js/"
+
+
+# ─── Show in Finder allowlist ──────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _clear_reveal_roots():
+    web._reveal_roots.clear()
+    yield
+    web._reveal_roots.clear()
+
+
+def test_reveal_selected_path_reveals(server, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    seen = tmp_path / "in"
+    seen.mkdir()
+    (seen / "a.pdf").write_bytes(b"%PDF-1.4\n")
+    web._register_reveal_path(str(seen))
+    popen = Mock()
+    monkeypatch.setattr(web.subprocess, "Popen", popen)
+    status, body = server.post_json("/reveal", {"path": str(seen / "a.pdf")})
+    assert status == 200
+    assert body == {"status": "shown"}
+    popen.assert_called_once()
+
+
+def test_reveal_unregistered_path_rejected(server, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "b.pdf").write_bytes(b"%PDF-1.4\n")
+    status, body = server.post_json("/reveal", {"path": str(other / "b.pdf")})
+    assert status == 404
+    assert body == {"error": "That file or folder no longer exists."}
+
+
+def test_reveal_rejection_is_uniform_for_missing_paths(server, tmp_path):
+    # An unregistered path and a registered-but-deleted path must answer
+    # identically, so the endpoint cannot confirm arbitrary paths exist.
+    web._register_reveal_path(str(tmp_path))
+    _, missing_body = server.post_json("/reveal", {"path": str(tmp_path / "gone.pdf")})
+    _, outside_body = server.post_json("/reveal", {"path": "/etc/hosts"})
+    assert missing_body == outside_body
+
+
+def test_reveal_symlink_escape_rejected(server, tmp_path):
+    allowed = tmp_path / "out"
+    allowed.mkdir()
+    secret = tmp_path / "secret.pdf"
+    secret.write_bytes(b"%PDF-1.4\n")
+    (allowed / "link.pdf").symlink_to(secret)
+    web._register_reveal_path(str(allowed))
+    status, _ = server.post_json("/reveal", {"path": str(allowed / "link.pdf")})
+    assert status == 404
+
+
+def test_reveal_relative_path_rejected(server):
+    status, _ = server.post_json("/reveal", {"path": "relative/file.pdf"})
+    assert status == 404
+
+
+def test_redact_registers_selected_and_produced_paths(server, tmp_path, sample_pdf, monkeypatch):
+    from unittest.mock import Mock
+
+    server.redact_and_wait(redact_payload(tmp_path, terms="Alice Smith"))
+    produced = tmp_path / "out" / "sample_redacted.pdf"
+    assert produced.exists()
+    # Patch after the job: web.subprocess is the shared subprocess module.
+    popen = Mock()
+    monkeypatch.setattr(web.subprocess, "Popen", popen)
+    status, body = server.post_json("/reveal", {"path": str(produced)})
+    assert (status, body) == (200, {"status": "shown"})
+    original = tmp_path / "in" / "sample.pdf"
+    status, body = server.post_json("/reveal", {"path": str(original)})
+    assert (status, body) == (200, {"status": "shown"})
+    status, _ = server.post_json("/reveal", {"path": "/etc/hosts"})
+    assert status == 404
