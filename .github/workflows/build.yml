@@ -31,6 +31,8 @@ jobs:
         app.conf
         requirements.txt
         server.sh
+        install.sh
+        uninstall.sh
         docucloak.command
         logo.svg
       test-command: ".venv/bin/pip install pytest && .venv/bin/python -m pytest tests -q"

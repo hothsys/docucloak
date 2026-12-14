@@ -23,6 +23,8 @@ jobs:
         app.conf
         requirements.txt
         server.sh
+        install.sh
+        uninstall.sh
         docucloak.command
         logo.svg
       app-kind: zip
