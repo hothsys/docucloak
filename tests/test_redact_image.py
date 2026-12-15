@@ -389,3 +389,34 @@ def test_tiff_verifies_frame_count_before_replacing_old_output(
     )
     assert out.read_bytes() == b"previous output"
     assert not (tmp_path / ".output.tiff.tmp").exists()
+
+
+@pytest.mark.parametrize(
+    ("orientation", "display_size"), [(6, (40, 80)), (1, (80, 40)), (None, (80, 40))]
+)
+def test_ocr_draw_and_saved_photo_agree_on_display_orientation(
+    monkeypatch, tmp_path, orientation, display_size
+):
+    source = tmp_path / "input.jpg"
+    photo = Image.new("RGB", (80, 40), WHITE)
+    exif = Image.Exif()
+    if orientation is not None:
+        exif[0x0112] = orientation
+    photo.save(source, exif=exif)
+    observed = []
+
+    def recognize(frame, **_):
+        observed.append(frame.size)
+        if frame.size == display_size:
+            return ocr_data(("marker", 10, 10, 16, 16))
+        return ocr_data()
+
+    monkeypatch.setattr(pytesseract, "image_to_data", recognize)
+    output = tmp_path / "output.jpg"
+    assert run(source, ["marker"], output) == ({"matches": 1}, None)
+    assert observed == [display_size]
+    with Image.open(output) as saved:
+        assert saved.size == display_size
+        assert saved.getexif().get(0x0112) in (None, 1)
+        assert max(saved.getpixel((18, 18))) < 15
+        assert min(saved.getpixel((3, 3))) > 220
