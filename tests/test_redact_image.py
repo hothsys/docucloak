@@ -269,3 +269,123 @@ def test_spaced_neighbor_line_is_redacted_and_left_intact(fake_ocr, tmp_path):
     img = Image.open(out)
     assert img.getpixel((12, second_top + 5)) == BLACK  # neighbor ink still there
     assert img.getpixel((12, second_top - 10)) == WHITE  # gap not painted
+
+
+@pytest.fixture
+def two_page_tiff(tmp_path):
+    first, second = Image.new("RGB", (100, 50), "white"), Image.new("RGB", (100, 50), "yellow")
+    path = tmp_path / "two.tiff"
+    first.save(path, save_all=True, append_images=[second])
+    return path
+
+
+def test_tiff_searches_a_later_page_and_preserves_both_in_order(
+    monkeypatch, two_page_tiff, tmp_path
+):
+    box = (10, 10, 20, 20)
+    seen = []
+
+    def recognize(frame, **_):
+        seen.append(frame.getpixel((0, 0)))
+        return ocr_data(("marked", *box)) if seen[-1] == (255, 255, 0) else ocr_data()
+
+    monkeypatch.setattr(pytesseract, "image_to_data", recognize)
+    out = tmp_path / "output.tiff"
+    assert run(two_page_tiff, ["marked"], out) == ({"matches": 1}, None)
+    assert seen == [WHITE, (255, 255, 0)]
+    with Image.open(out) as saved:
+        assert saved.n_frames == 2
+        assert saved.getpixel(center(box)) == WHITE
+        saved.seek(1)
+        assert saved.getpixel((0, 0)) == (255, 255, 0)
+        assert saved.getpixel(center(box)) == BLACK
+
+
+def test_tiff_no_match_writes_nothing(fake_ocr, two_page_tiff, tmp_path):
+    out = tmp_path / "output.tiff"
+    assert run(two_page_tiff, ["marked"], out) == ({"matches": 0, "skipped": True}, None)
+    assert not out.exists()
+
+
+def test_tiff_matches_and_pii_counts_sum_over_frames(monkeypatch, two_page_tiff, tmp_path):
+    from lib import ocr
+
+    monkeypatch.setattr(
+        ocr, "_ocr_matches", lambda *_: ([(("term", 0), [(10, 10, 20, 20)])], {"email": 2})
+    )
+    out = tmp_path / "output.tiff"
+    assert run(two_page_tiff, ["marked"], out) == ({"matches": 2, "pii": {"email": 4}}, None)
+
+
+@pytest.mark.parametrize("stop", ["error", "cancel"])
+def test_tiff_preserves_old_output_if_second_frame_fails(
+    monkeypatch, two_page_tiff, tmp_path, stop
+):
+    from lib import ocr
+
+    seen = []
+    cancelled = threading.Event()
+
+    def recognize(*_):
+        seen.append(True)
+        if len(seen) == 1:
+            return [(("term", 0), [(10, 10, 20, 20)])], {}
+        if stop == "error":
+            raise errors.RedactionError("OCR did not process page two")
+        cancelled.set()
+        return None
+
+    monkeypatch.setattr(ocr, "_ocr_matches", recognize)
+    out = tmp_path / "output.tiff"
+    out.write_bytes(b"previous output")
+    expected = "OCR did not process page two" if stop == "error" else "cancelled"
+    assert run(two_page_tiff, ["marked"], out, cancelled) == (None, expected)
+    assert seen == [True, True]
+    assert out.read_bytes() == b"previous output"
+    assert not (tmp_path / ".output.tiff.tmp").exists()
+
+
+def test_tiff_refuses_a_format_that_would_drop_frames(fake_ocr, two_page_tiff, tmp_path):
+    out = tmp_path / "output.png"
+    result, err = run(two_page_tiff, ["marked"], out)
+    assert result is None and "preserve all 2 frames in PNG" in err
+    assert not out.exists()
+
+
+def test_tiff_accounts_for_decoded_size_across_frames(
+    monkeypatch, fake_ocr, two_page_tiff, tmp_path
+):
+    from lib import redaction
+
+    monkeypatch.setattr(redaction, "MAX_MULTIPAGE_PIXELS", 7_500)
+    fake_ocr["data"] = ocr_data(("marked", 10, 10, 20, 20))
+    out = tmp_path / "output.tiff"
+    out.write_bytes(b"previous output")
+    assert run(two_page_tiff, ["marked"], out) == (
+        None,
+        "Multi-page TIFF exceeds the supported decoded image size",
+    )
+    assert out.read_bytes() == b"previous output"
+
+
+def test_tiff_verifies_frame_count_before_replacing_old_output(
+    monkeypatch, fake_ocr, two_page_tiff, tmp_path
+):
+    original_save = Image.Image.save
+
+    def short_write(self, path, format=None, **kwargs):
+        # Stand in for a backend that silently emits only the first page.
+        kwargs.pop("save_all", None)
+        kwargs.pop("append_images", None)
+        return original_save(self, path, format=format, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", short_write)
+    fake_ocr["data"] = ocr_data(("marked", 10, 10, 20, 20))
+    out = tmp_path / "output.tiff"
+    out.write_bytes(b"previous output")
+    assert run(two_page_tiff, ["marked"], out) == (
+        None,
+        "Image writer did not preserve the full frame count",
+    )
+    assert out.read_bytes() == b"previous output"
+    assert not (tmp_path / ".output.tiff.tmp").exists()

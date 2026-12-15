@@ -19,6 +19,7 @@ from .errors import (
 from .logging_setup import logger
 
 SUPPORTED_EXTS = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
+MAX_MULTIPAGE_PIXELS = 60_000_000
 
 # Embedded images smaller than this on either side (in stored pixels) are not
 # OCR'd: icons, bullets and separators carry no searchable text, and each
@@ -677,22 +678,76 @@ def _redact_image(
         logger.error("Cannot redact %s: pytesseract not installed", input_path)
         return None, MSG_NEEDS_TESSERACT
     logger.debug("Running OCR on image %s", input_path)
+    files_format = Image.registered_extensions().get(output_path.suffix.lower())
+    if files_format is None:
+        return None, "Unsupported image output format"
+    frames = []
+    matches = 0
+    total_pii = {}
+    total_pixels = 0
     try:
-        img = Image.open(str(input_path))
-        # Convert to RGB for drawing
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-    except (OSError, Image.DecompressionBombError) as e:
-        logger.warning("Cannot open image %s: %s", input_path, e)
-        return None, MSG_UNREADABLE_IMAGE
-    try:
-        ocr_result = ocr._ocr_matches(img, terms, cancel_event, pii_kinds)
+        with Image.open(input_path) as source:
+            frame_count = getattr(source, "n_frames", 1)
+            if frame_count > 1 and files_format != "TIFF":
+                return (
+                    None,
+                    f"Cannot preserve all {frame_count} frames in {files_format} output",
+                )
+            for index in range(frame_count):
+                if cancel_event.is_set():
+                    return None, "cancelled"
+                source.seek(index)
+                total_pixels += source.width * source.height
+                # Holding all pages for Pillow's multi-page writer needs a
+                # cumulative bound, even when every page is individually small.
+                if frame_count > 1 and total_pixels > MAX_MULTIPAGE_PIXELS:
+                    return (
+                        None,
+                        "Multi-page TIFF exceeds the supported decoded image size",
+                    )
+                frame = source.convert("RGB")
+                ocr_result = ocr._ocr_matches(frame, terms, cancel_event, pii_kinds)
+                if ocr_result is None:
+                    return None, "cancelled"
+                found, pii_counts = ocr_result
+                _cover_image_matches(frame, found, input_path)
+                matches += len(found)
+                for kind, count in pii_counts.items():
+                    total_pii[kind] = total_pii.get(kind, 0) + count
+                frames.append(frame)
     except RedactionError as e:
         return None, str(e)
-    if ocr_result is None:
-        logger.info("Cancelled while searching %s", input_path)
+    except (OSError, EOFError, Image.DecompressionBombError) as e:
+        logger.warning("Cannot read all frames of %s: %s", input_path, e)
+        return None, MSG_UNREADABLE_IMAGE
+    if cancel_event.is_set():
         return None, "cancelled"
-    found, pii_counts = ocr_result
+    if not matches:
+        return {"matches": 0, "skipped": True}, None
+    result = {"matches": matches}
+    if total_pii:
+        result["pii"] = total_pii
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _temp_output_path(output_path)
+    try:
+        options = {"save_all": True, "append_images": frames[1:]} if len(frames) > 1 else {}
+        frames[0].save(tmp, format=files_format, **options)
+        if len(frames) > 1:
+            with Image.open(tmp) as saved:
+                if saved.n_frames != len(frames):
+                    return None, "Image writer did not preserve the full frame count"
+        if cancel_event.is_set():
+            return None, "cancelled"
+        os.replace(tmp, output_path)
+    except (OSError, EOFError, ValueError) as e:
+        logger.warning("Cannot save all frames of %s: %s", input_path, e)
+        return None, "Could not save the redacted image in the requested format"
+    finally:
+        tmp.unlink(missing_ok=True)
+    return result, None
+
+
+def _cover_image_matches(img, found, input_path):
     draw = ImageDraw.Draw(img)
     for match_label, boxes in found:
         for x, y, w, h in boxes:
@@ -717,19 +772,6 @@ def _redact_image(
                     h,
                 )
             draw.rectangle([x, y, x + w, y + h], fill=(0, 0, 0))
-    if not found:
-        return {"matches": 0, "skipped": True}, None
-    result = {"matches": len(found)}
-    if pii_counts:
-        result["pii"] = pii_counts
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _temp_output_path(output_path)
-    try:
-        img.save(str(tmp), format=Image.registered_extensions()[output_path.suffix.lower()])
-        os.replace(tmp, output_path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return result, None
 
 
 def _temp_output_path(output_path: Path) -> Path:
