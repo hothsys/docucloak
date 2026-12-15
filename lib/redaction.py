@@ -730,9 +730,7 @@ def _redact_image(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _temp_output_path(output_path)
     try:
-        options = (
-            {"save_all": True, "append_images": frames[1:]} if len(frames) > 1 else {}
-        )
+        options = {"save_all": True, "append_images": frames[1:]} if len(frames) > 1 else {}
         frames[0].save(tmp, format=files_format, **options)
         if len(frames) > 1:
             with Image.open(tmp) as saved:
