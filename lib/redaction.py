@@ -6,7 +6,7 @@ from pathlib import Path
 
 # ─── Redaction logic ───────────────────────────────────────────────────────────
 import pymupdf as fitz
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from . import ocr, pii
 from .errors import (
@@ -705,7 +705,9 @@ def _redact_image(
                         None,
                         "Multi-page TIFF exceeds the supported decoded image size",
                     )
-                frame = source.convert("RGB")
+                # Use display-oriented pixels for both OCR and the redaction boxes.
+                # Pillow clears the transform from the returned image when it applies it.
+                frame = ImageOps.exif_transpose(source).convert("RGB")
                 ocr_result = ocr._ocr_matches(frame, terms, cancel_event, pii_kinds)
                 if ocr_result is None:
                     return None, "cancelled"
