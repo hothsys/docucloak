@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release:
-    uses: hothsys/.github/.github/workflows/reusable-release.yml@v2
+    uses: hothsys/.github/.github/workflows/reusable-release.yml@v3
     with:
       tag: ${{ github.ref_name }}
       artifact-name: docucloak-web
