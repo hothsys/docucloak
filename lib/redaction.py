@@ -8,7 +8,7 @@ from pathlib import Path
 import pymupdf as fitz
 from PIL import Image, ImageDraw, ImageOps
 
-from . import ocr, pii
+from . import ocr, pdf_hidden, pii
 from .errors import (
     MSG_NEEDS_TESSERACT,
     MSG_OVERLAP,
@@ -586,6 +586,16 @@ def _write_redacted_pdf(
         counts[kind] = counts.get(kind, 0) + count
     for kind, count in annot_pii.items():
         counts[kind] = counts.get(kind, 0) + count
+    legacy_match = bool(
+        matches or metadata_matches or annot_matches or attachment_matches or counts
+    )
+    _clear_annot_widget_matches(doc, annots, widgets)
+    # Existing behavior for payload matches: remove only the matching attachment.
+    for name in removed_attachments:
+        doc.embfile_del(name)
+    extra_fields, extra_pii = pdf_hidden.redact_extra_fields(doc, terms, pii_kinds)
+    for kind, count in extra_pii.items():
+        counts[kind] = counts.get(kind, 0) + count
     result = {"matches": matches, "pages": len(doc)}
     if ocr_pages:
         result["ocr_pages"] = ocr_pages
@@ -598,28 +608,26 @@ def _write_redacted_pdf(
     if attachment_matches:
         result["attachment_matches"] = attachment_matches
     if removed_attachments:
-        result["removed_attachments"] = removed_attachments
+        result["removed_attachments"] = [
+            "[redacted]"
+            if any(term.lower() in name.lower() for term in terms) or pii.find_pii(name, pii_kinds)
+            else name
+            for name in removed_attachments
+        ]
+    if extra_fields:
+        result["hidden_field_matches"] = extra_fields
     if counts:
         result["pii"] = counts
-    if (
-        matches == 0
-        and metadata_matches == 0
-        and annot_matches == 0
-        and attachment_matches == 0
-        and not counts
-    ):
+    if not legacy_match and not extra_fields and not extra_pii:
         return {**result, "skipped": True}
-    # Properties, XMP metadata and bookmarks can repeat sensitive text: clear them
-    bookmarks = len(doc.get_toc())
-    doc.set_metadata({})
-    doc.del_xml_metadata()
-    doc.set_toc([])
-    logger.debug("%s: cleared document metadata and %d bookmark(s)", label, bookmarks)
-    _clear_annot_widget_matches(doc, annots, widgets)
-    # A matching attachment is removed whole: redacting inside it is out of scope
-    for name in removed_attachments:
-        doc.embfile_del(name)
-        logger.debug("%s: removed matching attachment %s", label, name)
+    if legacy_match:
+        # Keep the existing scrub for the older search surfaces. For a hit
+        # only in a new field, preserve unrelated metadata and bookmarks.
+        bookmarks = len(doc.get_toc())
+        doc.set_metadata({})
+        doc.del_xml_metadata()
+        doc.set_toc([])
+        logger.debug("%s: cleared document metadata and %d bookmark(s)", label, bookmarks)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # garbage=3 drops objects no longer referenced (old images, metadata) so
     # redacted content cannot be recovered from the file
@@ -820,6 +828,8 @@ def _file_info(input_path, output_path, result, err, had_previous_output):
             extra += f", {result['metadata_matches']} in metadata/bookmarks"
         if result.get("annotation_matches"):
             extra += f", {result['annotation_matches']} in annotations/form fields"
+        for field, count in result.get("hidden_field_matches", {}).items():
+            extra += f", {count} in {field}"
         if result.get("removed_attachments"):
             extra += f", removed attachment(s): {', '.join(result['removed_attachments'])}"
         if result.get("ocr_pages"):
