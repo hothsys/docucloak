@@ -11,7 +11,7 @@ from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import config, jobs, pii, redaction, scheduler, tesseract
+from . import config, jobs, output_paths, pii, redaction, scheduler, tesseract
 from . import terms as term_utils
 from .logging_setup import logger
 
@@ -341,8 +341,6 @@ class Handler(SimpleHTTPRequestHandler):
         _register_reveal_path(out_resolved)
         if terms_file_path:
             _register_reveal_path(terms_file_path)
-        cancel = jobs._start_job()
-
         # Collect files, skipping the output directory if it lives inside the input directory
         files = []
         for root, dirs, filenames in os.walk(input_dir):
@@ -355,19 +353,22 @@ class Handler(SimpleHTTPRequestHandler):
                 for fn in sorted(filenames)
                 if Path(fn).suffix.lower() in redaction.SUPPORTED_EXTS
             )
+        try:
+            outputs = output_paths.plan_outputs(files, in_resolved, out_resolved, terms)
+        except (OSError, ValueError):
+            self._json_response(
+                {"error": "Could not choose unique output names that avoid the redaction terms."},
+                400,
+            )
+            return
+        cancel = jobs._start_job()
         with jobs._job_lock:
             jobs.job_state["total"] = len(files)
         logger.info("Found %d supported file(s) in %s", len(files), input_dir)
-        output_root = Path(output_dir).expanduser()
-
-        def output_for(fp):
-            # Mirror the input's subfolders so same-named files never collide
-            rel = fp.relative_to(in_resolved)
-            return output_root / rel.parent / (fp.stem + "_redacted" + fp.suffix)
 
         threading.Thread(
             target=scheduler._run_job,
-            args=(cancel.job_id, cancel, files, output_for, terms, pii_kinds),
+            args=(cancel.job_id, cancel, files, outputs.__getitem__, terms, pii_kinds),
             name="redaction-job",
             daemon=True,
         ).start()

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from conftest import REPO_DIR, SAMPLE_LINES, make_pdf, pdf_text, wait_for_job
@@ -362,6 +363,57 @@ def test_same_filename_in_different_subdirs_produces_two_outputs(server, tmp_pat
     paths = {r["path"] for r in state["results"]}
     assert len(paths) == 2
     assert len(os.listdir(tmp_path / "out")) == 2
+
+
+def test_output_names_hide_terms_without_collapsing_directories(server, tmp_path):
+    input_dir = tmp_path / "in"
+    terms = "Private Project,Secret Client"
+    originals = [
+        make_pdf(
+            input_dir / "Private Project" / "Secret Client.pdf",
+            [["Private Project", "Alpha remains"]],
+        ),
+        make_pdf(
+            input_dir / "Secret Client" / "Private Project.pdf", [["Secret Client", "Beta remains"]]
+        ),
+        make_pdf(input_dir / "_" / "ordinary.pdf", [["Private Project", "Gamma remains"]]),
+    ]
+    before = {path: path.read_bytes() for path in originals}
+    _, state = server.redact_and_wait(redact_payload(tmp_path, terms=terms))
+    results = {Path(item["path"]) for item in state["results"]}
+    output = tmp_path / "out"
+    assert len(results) == 3
+    assert len({p.parent for p in results}) == 3
+    assert output / "_" / "ordinary_redacted.pdf" in results
+    for path in results:
+        relative = str(path.relative_to(output)).lower()
+        assert "private project" not in relative and "secret client" not in relative
+        assert path.suffix == ".pdf"
+    assert {pdf_text(path).strip() for path in results} == {
+        "Alpha remains",
+        "Beta remains",
+        "Gamma remains",
+    }
+    assert all(path.read_bytes() == content for path, content in before.items())
+
+
+def test_matching_file_stems_do_not_overwrite_an_existing_output(server, tmp_path):
+    input_dir = tmp_path / "in"
+    make_pdf(input_dir / "Secret Client.pdf", [["Secret Client", "Alpha remains"]])
+    make_pdf(input_dir / "Private Project.pdf", [["Private Project", "Beta remains"]])
+    existing = tmp_path / "out" / "__redacted.pdf"
+    existing.parent.mkdir()
+    existing.write_bytes(b"existing file")
+    _, state = server.redact_and_wait(
+        redact_payload(tmp_path, terms="secret client,private project")
+    )
+    paths = {Path(item["path"]) for item in state["results"]}
+    assert len(paths) == 2 and existing not in paths
+    assert all(
+        "secret" not in path.name.lower() and "private" not in path.name.lower() for path in paths
+    )
+    assert {pdf_text(path).strip() for path in paths} == {"Alpha remains", "Beta remains"}
+    assert existing.read_bytes() == b"existing file"
 
 
 def test_per_file_exception_is_recorded_and_job_continues(server, tmp_path, sample_pdf):
