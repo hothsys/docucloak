@@ -249,11 +249,16 @@ function renderResults(results) {
       const skipped = !r.error && r.result && r.result.skipped;
       const cls = r.error ? "err" : skipped ? "skip" : "ok";
       const pii = describePii(r.result?.pii);
+      const hidden = Object.values(r.result?.hidden_field_matches || {}).reduce(
+        (sum, count) => sum + count,
+        0,
+      );
+      const hiddenNote = hidden ? ` · ${hidden} hidden ${hidden === 1 ? "match" : "matches"}` : "";
       const meta = r.error
         ? r.error
         : skipped
           ? "No matches, nothing to redact"
-          : `Saved as ${baseName(r.path)}${pii ? ` · ${pii}` : ""}`;
+          : `Saved as ${baseName(r.path)}${pii ? ` · ${pii}` : ""}${hiddenNote}`;
       const name = r.input ? baseName(r.input) : "unknown";
       // Redacted files show their copy; skipped or failed files show the original
       const target = r.path || r.input || "";
