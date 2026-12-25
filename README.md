@@ -8,7 +8,7 @@
 
 ## Quick Start
 
-Requires macOS, Python 3.10+ and [Tesseract](https://github.com/tesseract-ocr/tesseract) (`brew install tesseract`), which is needed for images and scanned PDFs. DocuCloak installs PyMuPDF, Pillow and pytesseract on first run if they are missing.
+Requires macOS, Python 3.11+ ([python.org](https://www.python.org/downloads/macos/); Apple's own Python is too old) and [Tesseract](https://github.com/tesseract-ocr/tesseract) (`brew install tesseract`), which is needed for images and scanned PDFs. DocuCloak installs PyMuPDF, Pillow and pytesseract on first run if they are missing.
 
 Install the shortcut, then open **DocuCloak** from /Applications:
 
