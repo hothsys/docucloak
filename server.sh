@@ -13,6 +13,26 @@ CODE_FILE="$APP_DIR/.server.code"   # checksum of the app files the running serv
 LOG_FILE="$APP_DIR/server.log"
 DEFAULT_PORT="${PORT:-5903}"  # PORT comes from app.conf (sourced above)
 
+new_enough_python() {
+  "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1
+}
+
+require_python() {
+  if [[ "$PYTHON" != python3 ]] && ! new_enough_python "$PYTHON"; then
+    echo "Ignoring .venv: it is broken or older than Python 3.11. Delete it, or recreate it with a newer Python." >&2
+    PYTHON=python3
+  fi
+  new_enough_python "$PYTHON" && return 0
+  echo "$APP_TITLE needs Python 3.11 or newer." >&2
+  if [[ "$(uname -s)" == Darwin ]]; then
+    echo "Install it from https://www.python.org/downloads/macos/, open a new Terminal window," >&2
+    echo "and run $0 start again." >&2
+  else
+    echo "Install a newer Python, then run $0 start again." >&2
+  fi
+  return 1
+}
+
 running_pid() {
   [[ -f "$PID_FILE" ]] || return 1
   local pid; pid="$(cat "$PID_FILE")"
@@ -39,6 +59,47 @@ for path in [root / 'app.py', *sorted((root / 'lib').rglob('*.py'))]:
 PY
 }
 
+# On a new Mac this path is only a placeholder until the Command Line Tools are in.
+APPLE_PYTHON="${APPLE_PYTHON:-/usr/bin/python3}"
+CLT_INSTALLER="Install Command Line Developer Tools"
+
+ensure_command_line_tools() {
+  # Only when python3 is Apple's placeholder. A Mac with its own Python, and
+  # Linux, never see the installer.
+  [[ "$(uname -s)" == Darwin ]] || return 0
+  [[ "$(command -v python3 || true)" == "$APPLE_PYTHON" ]] || return 0
+  xcode-select -p >/dev/null 2>&1 && return 0
+
+  local rerun="Run xcode-select --install, click Install, then run $0 start again."
+  echo "Apple's Command Line Tools are missing. Starting the installer..."
+  if ! xcode-select --install && ! pgrep -f "$CLT_INSTALLER" >/dev/null 2>&1; then
+    echo "The installer did not start. $rerun" >&2
+    return 1
+  fi
+
+  local poll="${CLT_POLL_SECONDS:-5}" limit="${CLT_WAIT_SECONDS:-3600}"
+  local started=$SECONDS seen=0 gone=0
+  echo "Click Install in Apple's dialog (enter your password if asked). Waiting for it to finish..."
+  until xcode-select -p >/dev/null 2>&1; do
+    if pgrep -f "$CLT_INSTALLER" >/dev/null 2>&1; then
+      seen=1 gone=0
+    elif (( seen )); then
+      gone=$((gone + 1))
+    fi
+    # The dialog was open and has stayed closed: cancelled.
+    if (( gone >= 3 )); then
+      echo "The install was closed before it finished. $rerun" >&2
+      return 1
+    fi
+    if (( SECONDS - started >= limit )); then
+      echo "Gave up waiting for the Command Line Tools. $rerun" >&2
+      return 1
+    fi
+    sleep "$poll"
+  done
+  echo "Command Line Tools installed."
+}
+
 start() {
   local port="${1:-$DEFAULT_PORT}"
   local pid
@@ -52,10 +113,12 @@ start() {
   if ! command -v tesseract >/dev/null 2>&1 && [[ ! -x /opt/homebrew/bin/tesseract && ! -x /usr/local/bin/tesseract ]]; then
     echo "Warning: Tesseract not found; scanned PDFs and images can't be redacted (brew install tesseract)." >&2
   fi
+  ensure_command_line_tools || return 1
   if port_in_use "$port"; then
     echo "Port $port is already in use by another program. Change PORT in app.conf, or stop that program." >&2
     return 1
   fi
+  require_python || return 1
   code_checksum > "$CODE_FILE"
   # Hand the resolved port (argument, else app.conf, else the default) to the backend.
   PORT="$port" nohup "$PYTHON" "$APP_DIR/app.py" >> "$LOG_FILE" 2>&1 &

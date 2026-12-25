@@ -3,7 +3,7 @@
 ## Requirements
 
 - macOS (DocuCloak is plain Python with its own in-page file browser, so it may also run on Windows and Linux, but only macOS is tested)
-- Python 3.10+
+- Python 3.11+. Apple's own Python is too old. If Apple's Command Line Tools are missing, `./server.sh start` opens their installer and waits.
 - [Tesseract](https://github.com/tesseract-ocr/tesseract), needed for images and scanned PDFs: `brew install tesseract`. A badge in the top-right corner of the app shows whether it was found; if not, a help window explains how to install it, and scanned PDFs and images are reported as **error** (never as skipped) while regular PDFs are still redacted. DocuCloak looks on your PATH and in `/opt/homebrew/bin` and `/usr/local/bin`, and checks again each time the page loads, so there's no need to restart after installing
 
 On first run, DocuCloak installs PyMuPDF, Pillow and pytesseract if they're missing. To install the exact versions the app is tested with:
