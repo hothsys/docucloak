@@ -458,8 +458,8 @@ class Handler(SimpleHTTPRequestHandler):
             logger.warning("Show in Finder rejected: %r", target)
             self._json_response(not_found, 404)
             return
-        if os.path.isdir(resolved) and _in_app_bundle(resolved):
-            logger.warning("Show in Finder rejected, .app folder: %r", target)
+        if _in_app_bundle(resolved):
+            logger.warning("Show in Finder rejected, in a .app folder: %r", target)
             self._json_response(not_found, 404)
             return
         target = resolved
@@ -649,8 +649,9 @@ def _browse_start_dir(current, want_file=False):
         candidate = os.path.expanduser(current)
         if want_file and os.path.isfile(candidate):
             candidate = os.path.dirname(candidate)
-        if os.path.isdir(candidate) and not _in_app_bundle(candidate):
-            return os.path.abspath(candidate)
+        if os.path.isdir(candidate):
+            if not _in_app_bundle(candidate):
+                return os.path.abspath(candidate)
         logger.debug("Browse start location %r does not exist; using home folder", current)
     return home
 
