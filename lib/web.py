@@ -649,9 +649,10 @@ def _browse_start_dir(current, want_file=False):
         candidate = os.path.expanduser(current)
         if want_file and os.path.isfile(candidate):
             candidate = os.path.dirname(candidate)
+        if _in_app_bundle(candidate):
+            candidate = ""
         if os.path.isdir(candidate):
-            if not _in_app_bundle(candidate):
-                return os.path.abspath(candidate)
+            return os.path.abspath(candidate)
         logger.debug("Browse start location %r does not exist; using home folder", current)
     return home
 
