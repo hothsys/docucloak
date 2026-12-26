@@ -28,6 +28,19 @@ def _register_reveal_path(path):
         _reveal_roots.add(os.path.realpath(path))
 
 
+def _in_app_bundle(path):
+    """True on a Mac for a .app folder, or anything inside one, also through a
+    symlink. Elsewhere .app is just a name."""
+    if sys.platform != "darwin":
+        return False
+    path = os.path.expanduser(str(path))
+    return any(
+        part.lower().endswith(".app")
+        for candidate in (os.path.abspath(path), os.path.realpath(path))
+        for part in Path(candidate).parts
+    )
+
+
 # ─── HTTP Handler ───────────────────────────────────────────────────────────────
 
 
@@ -310,6 +323,12 @@ class Handler(SimpleHTTPRequestHandler):
             logger.warning("Redaction not started: no output directory")
             self._json_response({"error": "Choose an output directory."}, 400)
             return
+        if _in_app_bundle(input_dir) or _in_app_bundle(output_dir):
+            logger.warning("Redaction not started: input or output is in a .app folder")
+            self._json_response(
+                {"error": "Apps (.app folders) can't be used. Choose a different folder."}, 400
+            )
+            return
         in_resolved = Path(input_dir).resolve()
         out_resolved = Path(output_dir).expanduser().resolve()
         if out_resolved == in_resolved:
@@ -348,6 +367,7 @@ class Handler(SimpleHTTPRequestHandler):
             if root_path == out_resolved or out_resolved in root_path.parents:
                 dirs[:] = []
                 continue
+            dirs[:] = [d for d in dirs if not _in_app_bundle(os.path.join(root, d))]
             files.extend(
                 root_path / fn
                 for fn in sorted(filenames)
@@ -436,6 +456,10 @@ class Handler(SimpleHTTPRequestHandler):
             resolved not in _reveal_roots and not resolved.startswith(prefixes)
         ) or not os.path.exists(resolved):
             logger.warning("Show in Finder rejected: %r", target)
+            self._json_response(not_found, 404)
+            return
+        if os.path.isdir(resolved) and _in_app_bundle(resolved):
+            logger.warning("Show in Finder rejected, .app folder: %r", target)
             self._json_response(not_found, 404)
             return
         target = resolved
@@ -534,6 +558,8 @@ def _list_dir(path, start="", want_file=False, field=""):
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.isdir(path):
         return {"error": "That folder doesn't exist any more."}, 404
+    if _in_app_bundle(path):
+        return {"error": "Apps (.app folders) can't be used."}, 400
     dirs, files = [], []
     try:
         with os.scandir(path) as entries:
@@ -542,7 +568,8 @@ def _list_dir(path, start="", want_file=False, field=""):
                     continue  # hidden files and folders
                 try:
                     if entry.is_dir():
-                        dirs.append(entry.name)
+                        if not _in_app_bundle(entry.path):
+                            dirs.append(entry.name)
                     elif want_file and entry.is_file():
                         files.append(entry.name)
                 except OSError:
@@ -622,7 +649,7 @@ def _browse_start_dir(current, want_file=False):
         candidate = os.path.expanduser(current)
         if want_file and os.path.isfile(candidate):
             candidate = os.path.dirname(candidate)
-        if os.path.isdir(candidate):
+        if os.path.isdir(candidate) and not _in_app_bundle(candidate):
             return os.path.abspath(candidate)
         logger.debug("Browse start location %r does not exist; using home folder", current)
     return home
