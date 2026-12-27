@@ -1116,3 +1116,63 @@ def test_redact_registers_selected_and_produced_paths(server, tmp_path, sample_p
     assert (status, body) == (200, {"status": "shown"})
     status, _ = server.post_json("/reveal", {"path": "/etc/hosts"})
     assert status == 404
+
+
+@pytest.fixture
+def mac(monkeypatch):
+    monkeypatch.setattr(web.sys, "platform", "darwin")
+
+
+@pytest.mark.parametrize("field", ["input_dir", "output_dir"])
+@pytest.mark.parametrize("sub", ["Thing.app", "Thing.APP/Contents"])
+def test_app_folder_is_rejected_as_input_or_output(server, tmp_path, mac, field, sub):
+    bundle = tmp_path / sub
+    if field == "input_dir":
+        bundle.mkdir(parents=True)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    payload = {"terms": "secret", "input_dir": str(plain), "output_dir": str(tmp_path / "out")}
+    payload[field] = str(bundle)
+    status, body = server.post_json("/redact", payload)
+    assert status == 400
+    assert ".app" in body["error"]
+    assert not (tmp_path / "out").exists()
+    if field == "output_dir":
+        assert not bundle.exists()
+
+
+def test_app_folder_is_hidden_from_browse(tmp_path, mac):
+    base = tmp_path / "browse"
+    base.mkdir()
+    (base / "Thing.app").mkdir()
+    (base / "docs").mkdir()
+    (base / "link").symlink_to(base / "Thing.app")
+    body, status = web._list_dir(str(base))
+    assert (status, body["dirs"]) == (200, ["docs"])
+    assert web._list_dir(str(base / "Thing.app"))[1] == 400
+
+
+def test_reveal_does_not_open_app_folder(server, tmp_path, mac, popen_calls):
+    (tmp_path / "Thing.app").mkdir()
+    web._register_reveal_path(str(tmp_path))
+    assert server.post_json("/reveal", {"path": str(tmp_path / "Thing.app")})[0] == 404
+    assert popen_calls == []
+
+
+def test_app_folder_inside_input_is_skipped(server, tmp_path, sample_pdf, mac):
+    bundle = sample_pdf.parent / "Thing.app"
+    bundle.mkdir()
+    (bundle / "inside.pdf").write_bytes(sample_pdf.read_bytes())
+    out = tmp_path / "out"
+    body, _ = server.redact_and_wait(redact_payload(tmp_path, terms="John Doe"))
+    assert body["files"] == 1
+    assert not list(out.rglob("inside*"))
+    assert list(out.rglob("*.pdf"))
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_app_is_just_a_name_off_the_mac(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(web.sys, "platform", platform)
+    (tmp_path / "browse" / "Thing.app").mkdir(parents=True)
+    assert web._list_dir(str(tmp_path / "browse"))[0]["dirs"] == ["Thing.app"]
+    assert not web._in_app_bundle(tmp_path / "browse" / "Thing.app")
