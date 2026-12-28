@@ -40,6 +40,16 @@ def page(browser, server):
     ctx.close()
 
 
+def test_unsupported_files_are_listed_after_a_run(page, tmp_path):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "photo.heic").write_bytes(b"")
+    fill_dirs(page, tmp_path)
+    page.fill("#terms", "John Doe")
+    page.click("text=Start Redaction")
+    sync_api.expect(page.locator("body")).to_contain_text("1 file not checked (unsupported type).")
+    sync_api.expect(page.locator("#results")).to_contain_text("photo.heic")
+
+
 def fill_dirs(page, tmp_path):
     page.fill("#inputDir", str(tmp_path / "in"))
     page.fill("#outputDir", str(tmp_path / "out"))
