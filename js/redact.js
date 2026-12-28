@@ -159,7 +159,7 @@ function uncheckedLine(data) {
   const linked = data.linked?.length || 0;
   return [
     n ? `${plural(n, "file")} not checked (unsupported type).` : "",
-    linked ? `Partial check: ${plural(linked, "linked folder")} not opened.` : "",
+    linked ? `Partial check: ${plural(linked, "folder")} not opened (linked or unreadable).` : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -262,7 +262,7 @@ function renderStatus(data) {
 function renderResults(results, unchecked = [], linked = []) {
   const baseName = (p) => p.split(/[\\/]/).pop();
   const skipped = [
-    ...linked.map((path) => [path, "Not checked: linked folder"]),
+    ...linked.map((path) => [path, "Not checked: linked or unreadable folder"]),
     ...unchecked.map((path) => [path, "Not checked: unsupported type"]),
   ];
   const notChecked = skipped.map(
