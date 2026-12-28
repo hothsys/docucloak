@@ -1,16 +1,25 @@
-"""Plan DocuCloak output names without exposing matched terms in relative paths."""
+"""Plan DocuCloak output names without exposing matched terms or detected values."""
 
 import re
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
+from . import pii
+
 
 def _key(name):
     return unicodedata.normalize("NFC", name).casefold()
 
 
-def plan_outputs(files, input_root, output_root, terms):
+def _mask_pii(text, pii_kinds):
+    text = unicodedata.normalize("NFC", text)
+    for match in reversed(pii.find_pii(text, pii_kinds)):
+        text = text[: match.start] + "_" + text[match.end :]
+    return text
+
+
+def plan_outputs(files, input_root, output_root, terms, pii_kinds=()):
     pattern = (
         re.compile(
             "|".join(
@@ -28,9 +37,10 @@ def plan_outputs(files, input_root, output_root, terms):
     used = defaultdict(set)
 
     def contains_term(text):
-        return (
-            pattern is not None and pattern.search(unicodedata.normalize("NFC", text)) is not None
-        )
+        normalized = unicodedata.normalize("NFC", text)
+        if pattern is not None and pattern.search(normalized):
+            return True
+        return bool(pii.find_pii(normalized, pii_kinds))
 
     def original_file_stem(relative):
         return relative.stem + "_redacted"
@@ -45,11 +55,17 @@ def plan_outputs(files, input_root, output_root, terms):
         if not contains_term(stem):
             regular[rel.parent].add(_key(stem + rel.suffix))
 
-    def allocate(parent, stem, extension=""):
+    def allocate(parent, name_stem, extension="", suffix=""):
         target = folders[parent]
+        stem = name_stem + suffix
+        # Detectors see the name as it was, before "_redacted" is added
         masked = (
-            pattern.sub("_", unicodedata.normalize("NFC", stem)) if contains_term(stem) else stem
+            _mask_pii(name_stem, pii_kinds) + suffix
+            if pii.find_pii(unicodedata.normalize("NFC", name_stem), pii_kinds)
+            else stem
         )
+        if pattern is not None and pattern.search(unicodedata.normalize("NFC", masked)):
+            masked = pattern.sub("_", unicodedata.normalize("NFC", masked))
         changed = masked != stem
         if contains_term(masked) or masked in ("", ".", ".."):
             masked = next(
@@ -83,5 +99,5 @@ def plan_outputs(files, input_root, output_root, terms):
         for directory in reversed(rel.parents):
             if directory not in folders:
                 folders[directory] = allocate(directory.parent, directory.name)
-        outputs[file] = allocate(rel.parent, original_file_stem(rel), rel.suffix)
+        outputs[file] = allocate(rel.parent, rel.stem, rel.suffix, "_redacted")
     return outputs
