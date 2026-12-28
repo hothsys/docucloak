@@ -156,7 +156,13 @@ function describePii(pii) {
 
 function uncheckedLine(data) {
   const n = data.unchecked?.length || 0;
-  return n ? `${plural(n, "file")} not checked (unsupported type).` : "";
+  const linked = data.linked?.length || 0;
+  return [
+    n ? `${plural(n, "file")} not checked (unsupported type).` : "",
+    linked ? `Partial check: ${plural(linked, "folder")} not opened (linked or unreadable).` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 function finishedMessage(data) {
@@ -253,11 +259,15 @@ function renderStatus(data) {
   }
 }
 
-function renderResults(results, unchecked = []) {
+function renderResults(results, unchecked = [], linked = []) {
   const baseName = (p) => p.split(/[\\/]/).pop();
-  const notChecked = unchecked.map(
-    (path) =>
-      `<div class="result-item skip"><button type="button" class="reveal" data-reveal="${escapeHtml(path)}" title="Show in folder: ${escapeHtml(path)}">${escapeHtml(baseName(path))}</button><span class="meta">Not checked: unsupported type</span></div>`,
+  const skipped = [
+    ...linked.map((path) => [path, "Not checked: linked or unreadable folder"]),
+    ...unchecked.map((path) => [path, "Not checked: unsupported type"]),
+  ];
+  const notChecked = skipped.map(
+    ([path, reason]) =>
+      `<div class="result-item skip"><button type="button" class="reveal" data-reveal="${escapeHtml(path)}" title="Show in folder: ${escapeHtml(path)}">${escapeHtml(baseName(path))}</button><span class="meta">${reason}</span></div>`,
   );
   const rows = results.map((r) => {
     const skipped = !r.error && r.result && r.result.skipped;
@@ -301,7 +311,10 @@ function pollStatus() {
       receiveTiming(data);
       renderStatus(data);
       const unchecked = data.running ? [] : data.unchecked || [];
-      if (data.results?.length || unchecked.length) renderResults(data.results || [], unchecked);
+      const linked = data.running ? [] : data.linked || [];
+      if (data.results?.length || unchecked.length || linked.length) {
+        renderResults(data.results || [], unchecked, linked);
+      }
       if (!data.running) {
         clearInterval(pollTimer);
         stopTicker();

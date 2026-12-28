@@ -138,6 +138,7 @@ class Handler(SimpleHTTPRequestHandler):
                             "results": jobs.job_state["results"],
                             "errors": jobs.job_state["errors"],
                             "unchecked": jobs.job_state["unchecked"],
+                            "linked": jobs.job_state["linked"],
                         }
                     )
                 return
@@ -364,12 +365,20 @@ class Handler(SimpleHTTPRequestHandler):
         # Collect files, skipping the output directory if it lives inside the input directory
         files = []
         unchecked = []  # other file types, reported so the check isn't read as complete
+        # os.walk lists folders it then can't or won't enter (unreadable, symlinked),
+        # so whatever is listed and never walked was left unchecked.
+        listed, walked = {}, set()
         for root, dirs, filenames in os.walk(input_dir):
+            walked.add(root)
             root_path = Path(root).resolve()
             if root_path == out_resolved or out_resolved in root_path.parents:
                 dirs[:] = []
                 continue
             dirs[:] = [d for d in dirs if not _in_app_bundle(os.path.join(root, d))]
+            for d in sorted(dirs):
+                shown = root_path / d
+                if not any(part.startswith(".") for part in shown.relative_to(in_resolved).parts):
+                    listed[os.path.join(root, d)] = str(shown)
             files.extend(
                 root_path / fn
                 for fn in sorted(filenames)
@@ -384,6 +393,7 @@ class Handler(SimpleHTTPRequestHandler):
                     part.startswith(".") for part in (root_path / fn).relative_to(in_resolved).parts
                 )
             )
+        linked = [shown for path, shown in listed.items() if path not in walked]
         try:
             outputs = output_paths.plan_outputs(files, in_resolved, out_resolved, terms, pii_kinds)
         except (OSError, ValueError):
@@ -396,6 +406,7 @@ class Handler(SimpleHTTPRequestHandler):
         with jobs._job_lock:
             jobs.job_state["total"] = len(files)
             jobs.job_state["unchecked"] = unchecked
+            jobs.job_state["linked"] = linked
         logger.info("Found %d supported file(s) in %s", len(files), input_dir)
 
         threading.Thread(
