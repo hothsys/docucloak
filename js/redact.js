@@ -157,7 +157,9 @@ function describePii(pii) {
 function uncheckedLine(data) {
   const n = data.unchecked?.length || 0;
   const linked = data.linked?.length || 0;
+  const hidden = data.hidden || [];
   return [
+    hidden.length ? `Hidden, not redacted:\n${hidden.map((item) => item.name).join("\n")}` : "",
     n ? `${plural(n, "file")} not checked (unsupported type).` : "",
     linked ? `Partial check: ${plural(linked, "folder")} not opened (linked or unreadable).` : "",
   ]
@@ -259,11 +261,15 @@ function renderStatus(data) {
   }
 }
 
-function renderResults(results, unchecked = [], linked = []) {
+function renderResults(results, unchecked = [], linked = [], hidden = []) {
   const baseName = (p) => p.split(/[\\/]/).pop();
   const skipped = [
     ...linked.map((path) => [path, "Not checked: linked or unreadable folder"]),
     ...unchecked.map((path) => [path, "Not checked: unsupported type"]),
+    ...hidden.map((item) => [
+      item.path,
+      `Not redacted: hidden ${item.name.endsWith("/") ? "folder" : "file"}`,
+    ]),
   ];
   const notChecked = skipped.map(
     ([path, reason]) =>
@@ -312,8 +318,10 @@ function pollStatus() {
       renderStatus(data);
       const unchecked = data.running ? [] : data.unchecked || [];
       const linked = data.running ? [] : data.linked || [];
-      if (data.results?.length || unchecked.length || linked.length) {
-        renderResults(data.results || [], unchecked, linked);
+      const hidden = data.running ? [] : data.hidden || [];
+      const skippedAny = unchecked.length || linked.length || hidden.length;
+      if (data.results?.length || skippedAny) {
+        renderResults(data.results || [], unchecked, linked, hidden);
       }
       if (!data.running) {
         clearInterval(pollTimer);

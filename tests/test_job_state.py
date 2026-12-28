@@ -24,6 +24,7 @@ def test_start_job_resets_state_and_returns_fresh_event():
         "errors": [],
         "unchecked": [],
         "linked": [],
+        "hidden": [],
     }
 
 
