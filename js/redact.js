@@ -154,7 +154,14 @@ function describePii(pii) {
   );
 }
 
+function uncheckedLine(data) {
+  const n = data.unchecked?.length || 0;
+  return n ? `${plural(n, "file")} not checked (unsupported type).` : "";
+}
+
 function finishedMessage(data) {
+  const unchecked = uncheckedLine(data);
+  const withUnchecked = (text) => (unchecked ? `${text}\n${unchecked}` : text);
   const results = data.results || [];
   const redacted = results.filter((r) => r.path).length;
   const skipped = results.filter((r) => !r.error && r.result && r.result.skipped).length;
@@ -177,9 +184,13 @@ function finishedMessage(data) {
   if (data.cancelled) {
     return `Cancelled${took ? ` after${took.slice(3)}` : ""}. ${plural(redacted, "file")} ${redacted === 1 ? "was" : "were"} redacted before stopping.`;
   }
-  if (data.total === 0) return "No PDFs or images were found in the input directory.";
+  if (data.total === 0) {
+    return withUnchecked("No PDFs or images were found in the input directory.");
+  }
   if (redacted === 0 && needOcr.length === 0 && otherFailed === 0) {
-    return `Done${took}. None of the files contain anything to redact, so no copies were made.`;
+    return withUnchecked(
+      `Done${took}. None of the ${unchecked ? "checked files" : "files"} contain anything to redact, so no copies were made.`,
+    );
   }
   const parts = [`${plural(redacted, "file")} redacted`];
   if (skipped) parts.push(`${skipped} had no matches`);
@@ -198,7 +209,7 @@ function finishedMessage(data) {
         "Install Tesseract to redact scanned PDFs and images (click the badge in the top-right corner for help).",
     );
   }
-  return lines.join("\n");
+  return withUnchecked(lines.join("\n"));
 }
 
 function renderStatus(data) {
@@ -242,29 +253,32 @@ function renderStatus(data) {
   }
 }
 
-function renderResults(results) {
+function renderResults(results, unchecked = []) {
   const baseName = (p) => p.split(/[\\/]/).pop();
-  document.getElementById("results").innerHTML = results
-    .map((r) => {
-      const skipped = !r.error && r.result && r.result.skipped;
-      const cls = r.error ? "err" : skipped ? "skip" : "ok";
-      const pii = describePii(r.result?.pii);
-      const hidden = Object.values(r.result?.hidden_field_matches || {}).reduce(
-        (sum, count) => sum + count,
-        0,
-      );
-      const hiddenNote = hidden ? ` · ${hidden} hidden ${hidden === 1 ? "match" : "matches"}` : "";
-      const meta = r.error
-        ? r.error
-        : skipped
-          ? "No matches, nothing to redact"
-          : `Saved as ${baseName(r.path)}${pii ? ` · ${pii}` : ""}${hiddenNote}`;
-      const name = r.input ? baseName(r.input) : "unknown";
-      // Redacted files show their copy; skipped or failed files show the original
-      const target = r.path || r.input || "";
-      return `<div class="result-item ${cls}"><button type="button" class="reveal" data-reveal="${escapeHtml(target)}" title="Show in folder: ${escapeHtml(target)}">${escapeHtml(name)}</button><span class="meta">${escapeHtml(meta)}</span></div>`;
-    })
-    .join("");
+  const notChecked = unchecked.map(
+    (path) =>
+      `<div class="result-item skip"><button type="button" class="reveal" data-reveal="${escapeHtml(path)}" title="Show in folder: ${escapeHtml(path)}">${escapeHtml(baseName(path))}</button><span class="meta">Not checked: unsupported type</span></div>`,
+  );
+  const rows = results.map((r) => {
+    const skipped = !r.error && r.result && r.result.skipped;
+    const cls = r.error ? "err" : skipped ? "skip" : "ok";
+    const pii = describePii(r.result?.pii);
+    const hidden = Object.values(r.result?.hidden_field_matches || {}).reduce(
+      (sum, count) => sum + count,
+      0,
+    );
+    const hiddenNote = hidden ? ` · ${hidden} hidden ${hidden === 1 ? "match" : "matches"}` : "";
+    const meta = r.error
+      ? r.error
+      : skipped
+        ? "No matches, nothing to redact"
+        : `Saved as ${baseName(r.path)}${pii ? ` · ${pii}` : ""}${hiddenNote}`;
+    const name = r.input ? baseName(r.input) : "unknown";
+    // Redacted files show their copy; skipped or failed files show the original
+    const target = r.path || r.input || "";
+    return `<div class="result-item ${cls}"><button type="button" class="reveal" data-reveal="${escapeHtml(target)}" title="Show in folder: ${escapeHtml(target)}">${escapeHtml(name)}</button><span class="meta">${escapeHtml(meta)}</span></div>`;
+  });
+  document.getElementById("results").innerHTML = [...rows, ...notChecked].join("");
 }
 
 function stopTicker() {
@@ -286,7 +300,8 @@ function pollStatus() {
       const data = await res.json();
       receiveTiming(data);
       renderStatus(data);
-      if (data.results?.length) renderResults(data.results);
+      const unchecked = data.running ? [] : data.unchecked || [];
+      if (data.results?.length || unchecked.length) renderResults(data.results || [], unchecked);
       if (!data.running) {
         clearInterval(pollTimer);
         stopTicker();

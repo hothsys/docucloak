@@ -78,6 +78,7 @@ def test_status_idle(server):
         "current": [],
         "results": [],
         "errors": [],
+        "unchecked": [],
     }
 
 
@@ -314,6 +315,24 @@ def test_redact_scans_recursively_and_filters_extensions(server, tmp_path, monke
             "w_redacted.bmp",
         ]
     )
+
+
+@pytest.mark.parametrize("with_pdf", [True, False])
+def test_unsupported_files_are_reported_as_not_checked(server, tmp_path, with_pdf):
+    inp = tmp_path / "in"
+    (inp / "sub").mkdir(parents=True)
+    (inp / ".git").mkdir()
+    if with_pdf:
+        make_pdf(inp / "top.pdf", [SAMPLE_LINES])
+    for name in ("photo.heic", "sub/letter.docx", ".DS_Store", ".git/config"):
+        (inp / name).write_bytes(b"")
+    out = inp / "redacted"
+    out.mkdir()
+    (out / "old.txt").write_text("output folder is not reported")
+    payload = redact_payload(tmp_path, terms="John Doe", output_dir=str(out))
+    body, state = server.redact_and_wait(payload)
+    assert body["files"] == int(with_pdf)
+    assert sorted(os.path.basename(p) for p in state["unchecked"]) == ["letter.docx", "photo.heic"]
 
 
 def test_redact_empty_input_dir(server, tmp_path):

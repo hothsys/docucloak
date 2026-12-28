@@ -137,6 +137,7 @@ class Handler(SimpleHTTPRequestHandler):
                             **_timing(jobs.job_state),
                             "results": jobs.job_state["results"],
                             "errors": jobs.job_state["errors"],
+                            "unchecked": jobs.job_state["unchecked"],
                         }
                     )
                 return
@@ -362,6 +363,7 @@ class Handler(SimpleHTTPRequestHandler):
             _register_reveal_path(terms_file_path)
         # Collect files, skipping the output directory if it lives inside the input directory
         files = []
+        unchecked = []  # other file types, reported so the check isn't read as complete
         for root, dirs, filenames in os.walk(input_dir):
             root_path = Path(root).resolve()
             if root_path == out_resolved or out_resolved in root_path.parents:
@@ -372,6 +374,15 @@ class Handler(SimpleHTTPRequestHandler):
                 root_path / fn
                 for fn in sorted(filenames)
                 if Path(fn).suffix.lower() in redaction.SUPPORTED_EXTS
+            )
+            # Hidden files and folders (.DS_Store, .git) aren't the user's documents
+            unchecked.extend(
+                str(root_path / fn)
+                for fn in sorted(filenames)
+                if Path(fn).suffix.lower() not in redaction.SUPPORTED_EXTS
+                and not any(
+                    part.startswith(".") for part in (root_path / fn).relative_to(in_resolved).parts
+                )
             )
         try:
             outputs = output_paths.plan_outputs(files, in_resolved, out_resolved, terms)
@@ -384,6 +395,7 @@ class Handler(SimpleHTTPRequestHandler):
         cancel = jobs._start_job()
         with jobs._job_lock:
             jobs.job_state["total"] = len(files)
+            jobs.job_state["unchecked"] = unchecked
         logger.info("Found %d supported file(s) in %s", len(files), input_dir)
 
         threading.Thread(

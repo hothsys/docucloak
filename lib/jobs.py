@@ -22,6 +22,7 @@ job_state = {
     "elapsed": None,
     "results": [],
     "errors": [],
+    "unchecked": [],
 }
 
 _job_lock = threading.Lock()
@@ -48,6 +49,7 @@ def _start_job():
             elapsed=None,
             results=[],
             errors=[],
+            unchecked=[],
         )
     _set_active_job(cancel.job_id)
     logger.debug("New redaction job started")
