@@ -385,7 +385,7 @@ class Handler(SimpleHTTPRequestHandler):
                 )
             )
         try:
-            outputs = output_paths.plan_outputs(files, in_resolved, out_resolved, terms)
+            outputs = output_paths.plan_outputs(files, in_resolved, out_resolved, terms, pii_kinds)
         except (OSError, ValueError):
             self._json_response(
                 {"error": "Could not choose unique output names that avoid the redaction terms."},
