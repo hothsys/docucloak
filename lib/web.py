@@ -365,22 +365,22 @@ class Handler(SimpleHTTPRequestHandler):
         # Collect files, skipping the output directory if it lives inside the input directory
         files = []
         unchecked = []  # other file types, reported so the check isn't read as complete
-        linked = []  # symlinked folders are not entered, so say so
-        for root, dirs, filenames in os.walk(input_dir):
+        # os.walk lists symlinked folders but doesn't enter them, so whatever is
+        # listed and never walked was left unchecked. Unreadable folders aren't links.
+        listed, walked, unreadable = {}, set(), set()
+        for root, dirs, filenames in os.walk(
+            input_dir, onerror=lambda e: unreadable.add(e.filename)
+        ):
+            walked.add(root)
             root_path = Path(root).resolve()
             if root_path == out_resolved or out_resolved in root_path.parents:
                 dirs[:] = []
                 continue
             dirs[:] = [d for d in dirs if not _in_app_bundle(os.path.join(root, d))]
-            linked.extend(
-                str(root_path / d)
-                for d in sorted(dirs)
-                if os.path.islink(root_path / d)
-                and (root_path / d).resolve() != out_resolved
-                and not any(
-                    part.startswith(".") for part in (root_path / d).relative_to(in_resolved).parts
-                )
-            )
+            for d in sorted(dirs):
+                shown = root_path / d
+                if not any(part.startswith(".") for part in shown.relative_to(in_resolved).parts):
+                    listed[os.path.join(root, d)] = str(shown)
             files.extend(
                 root_path / fn
                 for fn in sorted(filenames)
@@ -395,6 +395,9 @@ class Handler(SimpleHTTPRequestHandler):
                     part.startswith(".") for part in (root_path / fn).relative_to(in_resolved).parts
                 )
             )
+        linked = [  # symlinked folders are not entered, so say so
+            shown for path, shown in listed.items() if path not in walked | unreadable
+        ]
         try:
             outputs = output_paths.plan_outputs(files, in_resolved, out_resolved, terms)
         except (OSError, ValueError):
