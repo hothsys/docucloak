@@ -41,6 +41,21 @@ def _in_app_bundle(path):
     )
 
 
+# macOS bookkeeping: skipped like any hidden item, but not worth listing
+_SYSTEM_JUNK = {
+    ".DS_Store",
+    ".localized",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".TemporaryItems",
+    ".DocumentRevisions-V100",
+}
+
+
+def _is_system_junk(name):
+    return name in _SYSTEM_JUNK or name.startswith("._")
+
+
 # ─── HTTP Handler ───────────────────────────────────────────────────────────────
 
 
@@ -139,6 +154,7 @@ class Handler(SimpleHTTPRequestHandler):
                             "errors": jobs.job_state["errors"],
                             "unchecked": jobs.job_state["unchecked"],
                             "linked": jobs.job_state["linked"],
+                            "hidden": jobs.job_state["hidden"],
                         }
                     )
                 return
@@ -368,6 +384,7 @@ class Handler(SimpleHTTPRequestHandler):
         # os.walk lists folders it then can't or won't enter (unreadable, symlinked),
         # so whatever is listed and never walked was left unchecked.
         listed, walked = {}, set()
+        hidden = []  # hidden files and folders, left alone and named in the results
         for root, dirs, filenames in os.walk(input_dir):
             walked.add(root)
             root_path = Path(root).resolve()
@@ -375,23 +392,26 @@ class Handler(SimpleHTTPRequestHandler):
                 dirs[:] = []
                 continue
             dirs[:] = [d for d in dirs if not _in_app_bundle(os.path.join(root, d))]
+            for name, slash in [(d, "/") for d in sorted(dirs)] + [
+                (fn, "") for fn in sorted(filenames)
+            ]:
+                path = root_path / name
+                if name.startswith(".") and not _is_system_junk(name) and path != out_resolved:
+                    shown = path.relative_to(in_resolved).as_posix() + slash
+                    hidden.append({"path": str(path), "name": shown})
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            filenames = [fn for fn in filenames if not fn.startswith(".")]
             for d in sorted(dirs):
-                shown = root_path / d
-                if not any(part.startswith(".") for part in shown.relative_to(in_resolved).parts):
-                    listed[os.path.join(root, d)] = str(shown)
+                listed[os.path.join(root, d)] = str(root_path / d)
             files.extend(
                 root_path / fn
                 for fn in sorted(filenames)
                 if Path(fn).suffix.lower() in redaction.SUPPORTED_EXTS
             )
-            # Hidden files and folders (.DS_Store, .git) aren't the user's documents
             unchecked.extend(
                 str(root_path / fn)
                 for fn in sorted(filenames)
                 if Path(fn).suffix.lower() not in redaction.SUPPORTED_EXTS
-                and not any(
-                    part.startswith(".") for part in (root_path / fn).relative_to(in_resolved).parts
-                )
             )
         linked = [shown for path, shown in listed.items() if path not in walked]
         try:
@@ -407,6 +427,7 @@ class Handler(SimpleHTTPRequestHandler):
             jobs.job_state["total"] = len(files)
             jobs.job_state["unchecked"] = unchecked
             jobs.job_state["linked"] = linked
+            jobs.job_state["hidden"] = hidden
         logger.info("Found %d supported file(s) in %s", len(files), input_dir)
 
         threading.Thread(

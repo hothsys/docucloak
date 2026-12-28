@@ -80,6 +80,7 @@ def test_status_idle(server):
         "errors": [],
         "unchecked": [],
         "linked": [],
+        "hidden": [],
     }
 
 
@@ -345,6 +346,21 @@ def test_linked_folders_are_reported_and_not_followed(server, tmp_path):
     body, state = server.redact_and_wait(redact_payload(tmp_path, terms="John Doe"))
     assert body["files"] == 0
     assert [os.path.basename(p) for p in state["linked"]] == ["link", "loop"]
+
+
+def test_hidden_items_are_not_redacted_and_are_named(server, tmp_path):
+    inp = tmp_path / "in"
+    make_pdf(inp / ".archive" / "old.pdf", [SAMPLE_LINES])
+    make_pdf(inp / "sub" / ".draft.pdf", [SAMPLE_LINES])
+    make_pdf(inp / "kept.pdf", [SAMPLE_LINES])
+    (inp / ".DS_Store").write_bytes(b"x")
+    (inp / "._kept.pdf").write_bytes(b"x")
+    body, state = server.redact_and_wait(redact_payload(tmp_path, terms="John Doe"))
+    assert body["files"] == 1
+    assert [item["name"] for item in state["hidden"]] == [".archive/", "sub/.draft.pdf"]
+    assert state["unchecked"] == []
+    assert not (tmp_path / "out" / ".archive").exists()
+    assert not (tmp_path / "out" / "sub").exists()
 
 
 def test_redact_empty_input_dir(server, tmp_path):

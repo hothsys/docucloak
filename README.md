@@ -4,7 +4,7 @@
 
 <h1 align="center">DocuCloak</h1>
 
-<p align="center">A web app that runs on your Mac and redacts PDFs and images. Point it at an input directory, give it a list of terms or turn on automatic PII detection, and it writes blacked-out copies of every matching file to an output directory. Your originals are never modified. On a Mac, apps (<code>.app</code> folders) are skipped.</p>
+<p align="center">A web app that runs on your Mac and redacts PDFs and images. Point it at an input directory, give it a list of terms or turn on automatic PII detection, and it writes blacked-out copies of every matching file to an output directory. Your originals are never modified. On a Mac, apps (<code>.app</code> folders) are skipped. Hidden files and folders (names starting with a dot) are not redacted; each run names the ones it left alone. macOS bookkeeping such as <code>.DS_Store</code> is skipped without being listed.</p>
 
 ## Quick Start
 
