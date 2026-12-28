@@ -79,6 +79,7 @@ def test_status_idle(server):
         "results": [],
         "errors": [],
         "unchecked": [],
+        "linked": [],
     }
 
 
@@ -333,6 +334,17 @@ def test_unsupported_files_are_reported_as_not_checked(server, tmp_path, with_pd
     body, state = server.redact_and_wait(payload)
     assert body["files"] == int(with_pdf)
     assert sorted(os.path.basename(p) for p in state["unchecked"]) == ["letter.docx", "photo.heic"]
+
+
+def test_linked_folders_are_reported_and_not_followed(server, tmp_path):
+    inp = tmp_path / "in"
+    inp.mkdir()
+    make_pdf(tmp_path / "elsewhere" / "hidden.pdf", [SAMPLE_LINES])
+    (inp / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    (inp / "loop").symlink_to(inp, target_is_directory=True)
+    body, state = server.redact_and_wait(redact_payload(tmp_path, terms="John Doe"))
+    assert body["files"] == 0
+    assert [os.path.basename(p) for p in state["linked"]] == ["link", "loop"]
 
 
 def test_redact_empty_input_dir(server, tmp_path):

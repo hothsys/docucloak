@@ -138,6 +138,7 @@ class Handler(SimpleHTTPRequestHandler):
                             "results": jobs.job_state["results"],
                             "errors": jobs.job_state["errors"],
                             "unchecked": jobs.job_state["unchecked"],
+                            "linked": jobs.job_state["linked"],
                         }
                     )
                 return
@@ -364,12 +365,22 @@ class Handler(SimpleHTTPRequestHandler):
         # Collect files, skipping the output directory if it lives inside the input directory
         files = []
         unchecked = []  # other file types, reported so the check isn't read as complete
+        linked = []  # symlinked folders are not entered, so say so
         for root, dirs, filenames in os.walk(input_dir):
             root_path = Path(root).resolve()
             if root_path == out_resolved or out_resolved in root_path.parents:
                 dirs[:] = []
                 continue
             dirs[:] = [d for d in dirs if not _in_app_bundle(os.path.join(root, d))]
+            linked.extend(
+                str(root_path / d)
+                for d in sorted(dirs)
+                if os.path.islink(root_path / d)
+                and (root_path / d).resolve() != out_resolved
+                and not any(
+                    part.startswith(".") for part in (root_path / d).relative_to(in_resolved).parts
+                )
+            )
             files.extend(
                 root_path / fn
                 for fn in sorted(filenames)
@@ -396,6 +407,7 @@ class Handler(SimpleHTTPRequestHandler):
         with jobs._job_lock:
             jobs.job_state["total"] = len(files)
             jobs.job_state["unchecked"] = unchecked
+            jobs.job_state["linked"] = linked
         logger.info("Found %d supported file(s) in %s", len(files), input_dir)
 
         threading.Thread(
